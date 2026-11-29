@@ -529,10 +529,17 @@ async function loadTodayOrdersFromTable(today) {
     return (data || []).map(rowToOrder);
   } catch (err) { notifyStorageError("load", "orders(today)", err); return null; }
 }
+// Dashboard order history = the last HISTORY_DAYS days (~1,000 orders, ~0.9 MB).
+// All of it was ~1.9 MB and growing; a single request also silently stopped
+// at 1,000 rows. Older orders stay in the database (the credit reconcile
+// checks all of them on the server).
+const HISTORY_DAYS = 45;
 async function loadHistoryOrdersFromTable(excludeDate) {
   try {
+    const since = new Date(Date.now() - HISTORY_DAYS * 86400000).toISOString();
     const { data, error } = await selectAllRows(() => {
-      let q = supabase.from("orders").select("*").order("created_at", { ascending: false }).order("id", { ascending: true });
+      let q = supabase.from("orders").select("*").gte("created_at", since)
+        .order("created_at", { ascending: false }).order("id", { ascending: true });
       if (excludeDate) q = q.neq("date", excludeDate);
       return q;
     }, 5000);
@@ -801,11 +808,15 @@ function rowToCreditEntry(row) {
     note: row.note,
   };
 }
-async function saveCreditEntriesToTable(phone, entries) {
+// `skipExisting`: for entries with a deterministic id (delivery debit
+// "dlv:<order>", referral credit "ref:<order>") — if the row is already there,
+// leave it untouched instead of overwriting it. The dashboard no longer holds
+// every entry in memory, so the database is the duplicate guard.
+async function saveCreditEntriesToTable(phone, entries, { skipExisting = false } = {}) {
   if (!entries || entries.length === 0) return;
   try {
     const rows = entries.map(e => creditEntryToRow(phone, e));
-    const { error } = await supabase.from("credit_ledger").upsert(rows, { onConflict: "id" });
+    const { error } = await supabase.from("credit_ledger").upsert(rows, { onConflict: "id", ignoreDuplicates: skipExisting });
     if (error) notifyStorageError("save", "credit_ledger", error);
   } catch (err) { notifyStorageError("save", "credit_ledger", err); }
 }
@@ -821,58 +832,65 @@ async function deleteCreditEntryRow(entryId) {
     if (error) notifyStorageError("delete", "credit_ledger", error);
   } catch (err) { notifyStorageError("delete", "credit_ledger", err); }
 }
-async function replaceAllCreditEntries(phone, entries) {
-  // Used by reconcile, where the entry set for a phone is fully rebuilt.
-  await deleteCreditForPhone(phone);
-  await saveCreditEntriesToTable(phone, entries);
+// ── Credit summary (worked out on the server) ──
+// One line per customer instead of every ledger entry: the full ledger was
+// ~293 KB, grew ~215 KB a month, and a single request silently stopped at
+// 1,000 rows (hid every entry after 27 Nov 2026 and skewed the totals).
+//   { phone, name, tower, flat, balance, lastDate, entryCount }
+// `phones` = refresh just those customers; omit for everyone.
+function rowToCreditSummary(r) {
+  return {
+    phone: r.phone, name: r.name || "", tower: r.tower || "", flat: r.flat || "",
+    balance: Number(r.balance) || 0, lastDate: r.lastDate || null, entryCount: Number(r.entryCount) || 0,
+  };
 }
-// Groups flat ledger rows back into the app's { phone, name, tower,
-// flat, entries[] } shape, using the customers table for the display
-// fields rather than storing them redundantly on every entry.
-async function loadCreditFromTable() {
+async function loadCreditSummary(phones) {
   try {
-    const [{ data: rows, error: e1 }, { data: custRows, error: e2 }] = await Promise.all([
-      // Paged: a single request stops at 1,000 rows, which hid every entry
-      // after the 1,000th (27 Nov 2026 onwards) and skewed the totals.
-      selectAllRows(() => supabase.from("credit_ledger").select("*").order("created_at", { ascending: true }).order("id", { ascending: true })),
-      selectAllRows(() => supabase.from("customers").select("phone, name, tower, flat").order("phone", { ascending: true })),
-    ]);
-    if (e1) { notifyStorageError("load", "credit_ledger", e1); return null; }
-    if (e2) { notifyStorageError("load", "credit_ledger(customers)", e2); }
-    const custByPhone = new Map((custRows || []).map(c => [c.phone, c]));
-    const byPhone = new Map();
-    for (const row of rows || []) {
-      if (!byPhone.has(row.phone)) {
-        const c = custByPhone.get(row.phone);
-        byPhone.set(row.phone, { phone: row.phone, name: c?.name || "", tower: c?.tower || "", flat: c?.flat || "", entries: [] });
-      }
-      byPhone.get(row.phone).entries.push(rowToCreditEntry(row));
-    }
-    return Array.from(byPhone.values());
-  } catch (err) { notifyStorageError("load", "credit_ledger", err); return null; }
+    // Staff only (the RPC refuses anyone else) — customers' pages load this
+    // App too, so skip quietly instead of showing them an error banner.
+    const { data: s } = await supabase.auth.getSession();
+    if (!isStaffSession(s?.session)) return [];
+    const { data, error } = await supabase.rpc("staff_credit_summary", phones ? { p_phones: phones } : {});
+    if (error) { notifyStorageError("load", "credit summary", error); return null; }
+    return (data || []).map(rowToCreditSummary);
+  } catch (err) { notifyStorageError("load", "credit summary", err); return null; }
 }
-// Applies one credit_ledger realtime event to the grouped credit list, so a
-// single new entry doesn't re-download the whole ledger (~210 KB) on every
-// device. DELETE payloads only carry the primary key (id).
-function applyCreditRowChange(list, payload, customers) {
-  const removeId = (groups, id) => groups
-    .map(g => g.entries.some(e => e.id === id) ? { ...g, entries: g.entries.filter(e => e.id !== id) } : g);
-  if (payload.eventType === "DELETE") {
-    const id = payload.old?.id;
-    return id ? removeId(list || [], id).filter(g => g.entries.length > 0) : list;
-  }
-  const row = payload.new;
-  if (!row || !row.id || !row.phone) return list;
-  const entry = rowToCreditEntry(row);
-  let groups = removeId(list || [], row.id).filter(g => g.entries.length > 0 || g.phone === row.phone);
-  if (!groups.some(g => g.phone === row.phone)) {
-    const c = (customers || []).find(x => x.phone === row.phone);
-    groups = [...groups, { phone: row.phone, name: c?.name || "", tower: c?.tower || "", flat: c?.flat || "", entries: [] }];
-  }
-  return groups.map(g => g.phone !== row.phone ? g : {
-    ...g,
-    entries: [...g.entries, entry].sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime()),
+// Merges refreshed summary lines for `phones` into the list: updated lines
+// replace old ones, and a phone with no entries left drops out.
+function mergeCreditSummary(list, phones, fresh) {
+  const want = new Set(phones);
+  const byPhone = new Map((fresh || []).map(c => [c.phone, c]));
+  const kept = (list || []).filter(c => !want.has(c.phone));
+  return [...kept, ...[...want].map(p => byPhone.get(p)).filter(Boolean)];
+}
+// One customer's entries — loaded only when the owner opens that customer.
+async function loadCreditEntries(phone) {
+  try {
+    const { data, error } = await selectAllRows(() => supabase.from("credit_ledger").select("*")
+      .eq("phone", phone).order("created_at", { ascending: true }).order("id", { ascending: true }));
+    if (error) { notifyStorageError("load", "credit_ledger(customer)", error); return null; }
+    return (data || []).map(rowToCreditEntry);
+  } catch (err) { notifyStorageError("load", "credit_ledger(customer)", err); return null; }
+}
+// Excel export only: every entry (optionally from a date), grouped by customer
+// in the old { phone, name, tower, flat, entries[] } shape. Fetched on the click.
+async function loadCreditForExport(summary, fromDateStr) {
+  const { data, error } = await selectAllRows(() => {
+    let q = supabase.from("credit_ledger").select("*").order("created_at", { ascending: true }).order("id", { ascending: true });
+    if (fromDateStr) q = q.gte("created_at", new Date(fromDateStr).toISOString());
+    return q;
   });
+  if (error) { notifyStorageError("load", "credit_ledger(export)", error); return null; }
+  const info = new Map((summary || []).map(c => [c.phone, c]));
+  const byPhone = new Map();
+  for (const row of data || []) {
+    if (!byPhone.has(row.phone)) {
+      const c = info.get(row.phone);
+      byPhone.set(row.phone, { phone: row.phone, name: c?.name || "", tower: c?.tower || "", flat: c?.flat || "", entries: [] });
+    }
+    byPhone.get(row.phone).entries.push(rowToCreditEntry(row));
+  }
+  return Array.from(byPhone.values());
 }
 
 function genId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
@@ -8063,14 +8081,15 @@ function getMonthStart() {
   const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-01`;
 }
 
-function filterCreditByDate(credit, fromDateStr) {
-  const from = new Date(fromDateStr);
-  return credit.map(c => ({ ...c, entries: c.entries.filter(e => new Date(e.date) >= from) }))
-               .filter(c => c.entries.length > 0);
-}
 
-function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredit, onDeleteEntry, onResetCustomer, onDeleteCustomer, onReconcile }) {
+// `credit` here is the server summary: one line per customer
+// ({ phone, name, tower, flat, balance, lastDate, entryCount }). The open
+// customer's entries are fetched on their own (see `entries` below).
+function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredit, onDeleteEntry, onResetCustomer, onDeleteCustomer, onReconcile, onPreviewReconcile }) {
   const [selected, setSelected]       = useState(null);
+  const [selectedEntries, setSelectedEntries] = useState(null); // null = loading
+  const [exporting, setExporting]     = useState("");
+  const [reconcilePreview, setReconcilePreview] = useState(null);
   const [showPayModal, setShowPayModal] = useState(false);
   const [payAmt, setPayAmt]           = useState("");
   const [payNote, setPayNote]         = useState("");
@@ -8110,21 +8129,46 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
   const getBalance = (entries) =>
     entries.reduce((s, e) => e.type === "debit" ? s + e.amount : s - e.amount, 0);
 
-  const totalOwed = credit.reduce((s, c) => {
-    const bal = getBalance(c.entries); return bal > 0 ? s + bal : s;
-  }, 0);
+  const totalOwed = credit.reduce((s, c) => c.balance > 0 ? s + c.balance : s, 0);
 
-  const settledCount = credit.filter(c => c.entries.length > 0 && getBalance(c.entries) === 0).length;
+  const settledCount = credit.filter(c => c.entryCount > 0 && c.balance === 0).length;
   const sorted = [...credit]
     .filter(c => {
-      if (!search) return showSettled || getBalance(c.entries) !== 0;
+      if (!search) return showSettled || c.balance !== 0;
       return c.name.toLowerCase().includes(search.toLowerCase()) ||
              c.phone.includes(search) ||
              c.tower.toLowerCase().includes(search.toLowerCase());
     })
-    .sort((a, b) => getBalance(b.entries) - getBalance(a.entries));
+    .sort((a, b) => b.balance - a.balance);
 
   const selectedCustomer = credit.find(c => c.phone === selected);
+
+  // Open customer's entries: fetched when opened, and again whenever their
+  // summary line changes (new payment, delivery debit, deletion, realtime).
+  useEffect(() => {
+    if (!selected) { setSelectedEntries(null); return; }
+    let alive = true;
+    loadCreditEntries(selected).then(rows => { if (alive && rows) setSelectedEntries(rows); });
+    return () => { alive = false; };
+  }, [selected, selectedCustomer?.balance, selectedCustomer?.entryCount, selectedCustomer?.lastDate]);
+  useEffect(() => { setSelectedEntries(null); }, [selected]);
+
+  // Reconcile check runs on the server (all orders, not just the loaded ones).
+  const refreshReconcilePreview = useCallback(async () => {
+    if (!onPreviewReconcile) return;
+    const p = await onPreviewReconcile();
+    if (p) setReconcilePreview(p);
+  }, [onPreviewReconcile]);
+  useEffect(() => { refreshReconcilePreview(); }, [refreshReconcilePreview]);
+
+  const runExport = async (period, fromDateStr) => {
+    if (exporting) return;
+    setExporting(period);
+    try {
+      const data = await loadCreditForExport(credit, fromDateStr);
+      if (data) exportCreditCSV(data, period);
+    } finally { setExporting(""); }
+  };
 
   const handlePayment = () => {
     const amt = parseFloat(payAmt);
@@ -8152,57 +8196,15 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
     setShowResetModal(false); setResetPin(""); setResetPinError("");
   };
 
-  // ── Reconcile preview (live) ──
-  // Computes what the ledger WOULD look like after reconcile, so the user can
-  // see exactly what will change before confirming.
-  const reconcilePreview = (() => {
-    const today = todayStr();
-    const allOrders = [
-      ...(todayOrders || []).filter(o => o.date === today),
-      ...(ordersHistory || []),
-    ];
-    const deliveredOrders = allOrders.filter(o => o.status === "delivered");
-    const legitDebitsByPhone = new Map(); // phone -> count of delivered orders
-    let legitDebitTotal = 0;
-    for (const o of deliveredOrders) {
-      legitDebitsByPhone.set(o.phone, (legitDebitsByPhone.get(o.phone) || 0) + 1);
-      legitDebitTotal += o.total;
-    }
-    let currentAutoDebitCount = 0;
-    let currentAutoDebitTotal = 0;
-    let manualCount = 0;
-    for (const cust of credit || []) {
-      for (const e of cust.entries || []) {
-        if (e.note === "Order delivered") {
-          currentAutoDebitCount += 1;
-          currentAutoDebitTotal += e.amount;
-        } else {
-          manualCount += 1;
-        }
-      }
-    }
-    const duplicatesRemoved = Math.max(0, currentAutoDebitCount - deliveredOrders.length);
-    const phantomAmount = Math.max(0, currentAutoDebitTotal - legitDebitTotal);
-    // Compute what NET total would become after reconcile
-    const currentNetOwed = (credit || []).reduce((s, c) => {
-      const bal = getBalance(c.entries); return bal > 0 ? s + bal : s;
-    }, 0);
-    const newNetOwed = Math.max(0, currentNetOwed - phantomAmount);
-    return {
-      duplicatesRemoved,
-      phantomAmount,
-      manualPreserved: manualCount,
-      currentNetOwed,
-      newNetOwed,
-      deliveredCount: deliveredOrders.length,
-    };
-  })();
+  // Reconcile preview comes from the server (staff_credit_reconcile, not applied):
+  // { duplicatesRemoved, phantomAmount, manualPreserved, deliveredCount, currentNetOwed, newNetOwed }
 
   const handleReconcileConfirm = async () => {
     if (reconcilePin !== RESET_PIN) { setReconcilePinError("Wrong PIN. Try again."); return; }
     setReconciling(true);
     try {
       await onReconcile();
+      await refreshReconcilePreview();
       setShowReconcileModal(false);
       setReconcilePin("");
       setReconcilePinError("");
@@ -8215,8 +8217,10 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
 
   // ─── INDIVIDUAL CUSTOMER LEDGER ───
   if (selected && selectedCustomer) {
-    const entries = [...selectedCustomer.entries].sort((a, b) => new Date(a.date) - new Date(b.date));
-    const balance = getBalance(selectedCustomer.entries);
+    const entries = [...(selectedEntries || [])].sort((a, b) => new Date(a.date) - new Date(b.date));
+    // Header uses the server balance (correct even while entries load);
+    // once entries are in, they're the source for the running balance.
+    const balance = selectedEntries ? getBalance(selectedEntries) : selectedCustomer.balance;
     let running = 0;
 
     return (
@@ -8275,7 +8279,12 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
 
         {/* Ledger table */}
         <div style={{ marginTop: 16 }}>
-          {entries.length === 0 ? (
+          {selectedEntries === null ? (
+            <div style={{ textAlign: "center", padding: 40, color: C.inkMid }}>
+              <div style={{ fontSize: 32, marginBottom: 8 }}>📒</div>
+              <p>Loading entries…</p>
+            </div>
+          ) : entries.length === 0 ? (
             <div style={{ textAlign: "center", padding: 40, color: C.inkMid }}>
               <div style={{ fontSize: 32, marginBottom: 8 }}>📒</div>
               <p>No transactions yet</p>
@@ -8511,7 +8520,7 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
           <div style={{ fontSize: 11, color: C.inkMid, fontWeight: 600 }}>Total to Receive</div>
         </div>
         <div className="ht-card" style={{ padding: "14px 12px", textAlign: "center" }}>
-          <div style={{ fontSize: 20, fontWeight: 900, color: C.ink }}>{credit.filter(c => getBalance(c.entries) > 0).length}</div>
+          <div style={{ fontSize: 20, fontWeight: 900, color: C.ink }}>{credit.filter(c => c.balance > 0).length}</div>
           <div style={{ fontSize: 11, color: C.inkMid, fontWeight: 600 }}>Customers Pending</div>
         </div>
       </div>
@@ -8522,23 +8531,26 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
           <button
             className="ht-btn btn-secondary btn-sm btn-full"
-            onClick={() => exportCreditCSV(filterCreditByDate(credit, getWeekStart()), "Weekly")}
+            disabled={!!exporting}
+            onClick={() => runExport("Weekly", getWeekStart())}
           >
-            📅 This Week
+            {exporting === "Weekly" ? "Preparing…" : "📅 This Week"}
           </button>
           <button
             className="ht-btn btn-secondary btn-sm btn-full"
-            onClick={() => exportCreditCSV(filterCreditByDate(credit, getMonthStart()), "Monthly")}
+            disabled={!!exporting}
+            onClick={() => runExport("Monthly", getMonthStart())}
           >
-            🗓 This Month
+            {exporting === "Monthly" ? "Preparing…" : "🗓 This Month"}
           </button>
         </div>
         <button
           className="ht-btn btn-secondary btn-sm btn-full"
           style={{ marginTop: 8 }}
-          onClick={() => exportCreditCSV(credit, "All")}
+          disabled={!!exporting}
+          onClick={() => runExport("All", null)}
         >
-          📋 Full Ledger (All time)
+          {exporting === "All" ? "Preparing…" : "📋 Full Ledger (All time)"}
         </button>
         <p style={{ fontSize: 11, color: C.inkLight, marginTop: 8 }}>
           ⚠️ Download weekly every Sunday as a safe backup. Do not rely on this app alone for credit records.
@@ -8546,7 +8558,7 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
       </div>
 
       {/* Reconcile Ledger — shown only when duplicates are detected */}
-      {reconcilePreview.duplicatesRemoved > 0 && (
+      {reconcilePreview && reconcilePreview.duplicatesRemoved > 0 && (
         <div className="ht-card" style={{
           padding: "14px 16px", marginBottom: 14,
           background: "#FFF8E1", border: "1.5px solid #FFB74D",
@@ -8593,8 +8605,8 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
         </div>
       ) : (
         sorted.map(c => {
-          const balance = getBalance(c.entries);
-          const lastEntry = [...c.entries].sort((a, b) => new Date(b.date) - new Date(a.date))[0];
+          const balance = c.balance;
+          const lastEntry = c.lastDate ? { date: c.lastDate } : null;
           return (
             <div
               key={c.phone}
@@ -8622,7 +8634,7 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
                   <div style={{ fontSize: 11, fontWeight: 600, color: balance > 0 ? C.red : balance < 0 ? C.green : C.inkMid }}>
                     {balance > 0 ? "to receive" : balance < 0 ? "you owe" : "settled"}
                   </div>
-                  <div style={{ fontSize: 11, color: C.inkLight, marginTop: 3 }}>{c.entries.length} entries</div>
+                  <div style={{ fontSize: 11, color: C.inkLight, marginTop: 3 }}>{c.entryCount} entries</div>
                 </div>
               </div>
             </div>
@@ -8836,7 +8848,7 @@ function PinGate({ label, onUnlock }) {
   );
 }
 
-function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrders, ordersHistory, customers, credit, kitchenOpen, kitchenPause = null, poll, pollResponses, promoCodes, referralConfig, onSaveMenu, onSavePlanConfig, onSaveContactInfo, onMarkContactRead, onDeleteContactMessage, onAdvanceOrder, onAdvanceOrders /* TEMP-BATCH-BOARD */, onRejectOrder, onLogout, onAddCredit, onDeleteCreditEntry, onResetCreditCustomer, onDeleteCreditCustomer, onReconcileCredit, onToggleKitchen, onPauseKitchen, onExtendPause, onResumeKitchen, onResetAllData, onSavePoll, onTogglePoll, onClearPollResponses, onSavePromoCodes, onSaveReferralConfig }) {
+function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrders, ordersHistory, customers, credit, kitchenOpen, kitchenPause = null, poll, pollResponses, promoCodes, referralConfig, onSaveMenu, onSavePlanConfig, onSaveContactInfo, onMarkContactRead, onDeleteContactMessage, onAdvanceOrder, onAdvanceOrders /* TEMP-BATCH-BOARD */, onRejectOrder, onLogout, onAddCredit, onDeleteCreditEntry, onResetCreditCustomer, onDeleteCreditCustomer, onReconcileCredit, onPreviewReconcile, onToggleKitchen, onPauseKitchen, onExtendPause, onResumeKitchen, onResetAllData, onSavePoll, onTogglePoll, onClearPollResponses, onSavePromoCodes, onSaveReferralConfig }) {
   const [tab, setTabRaw] = useState("orders");
   const [openCustomerId, setOpenCustomerId] = useState(null); // lets reports deep-link into a customer profile
   // PIN gate for credit / analytics / customers: the unlock applies to ONE tab
@@ -8867,7 +8879,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
   }, [todayOrders, ordersHistory]);
 
   const pendingCount = dashboardOrders.filter(o => o.status === "pending").length;
-  const creditAlert = credit.filter(c => c.entries.reduce((s, e) => e.type === "debit" ? s + e.amount : s - e.amount, 0) > 0).length;
+  const creditAlert = credit.filter(c => c.balance > 0).length;
   const unreadContactCount = (contactMessages || []).filter(m => !m.read).length;
   const tabs = [
     { id: "orders",   label: "📦 Orders" },
@@ -8992,7 +9004,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
         {PROTECTED_TABS.includes(tab) && !sensitiveUnlocked && (
           <PinGate label={tabs.find(t => t.id === tab)?.label.replace(/^\S+\s/, "")} onUnlock={() => setUnlockedTab(tab)} />
         )}
-        {tab === "credit"    && sensitiveUnlocked && <CreditLedger credit={credit} todayOrders={todayOrders} ordersHistory={ordersHistory} onAddCredit={onAddCredit} onDeleteEntry={onDeleteCreditEntry} onResetCustomer={onResetCreditCustomer} onDeleteCustomer={onDeleteCreditCustomer} onReconcile={onReconcileCredit} />}
+        {tab === "credit"    && sensitiveUnlocked && <CreditLedger credit={credit} todayOrders={todayOrders} ordersHistory={ordersHistory} onAddCredit={onAddCredit} onDeleteEntry={onDeleteCreditEntry} onResetCustomer={onResetCreditCustomer} onDeleteCustomer={onDeleteCreditCustomer} onReconcile={onReconcileCredit} onPreviewReconcile={onPreviewReconcile} />}
         {tab === "analytics" && sensitiveUnlocked && <AnalyticsPanel todayOrders={todayOrders} ordersHistory={ordersHistory} customers={customers} onResetAllData={onResetAllData} onOpenCustomer={(id) => { setOpenCustomerId(id); setTab("customers"); }} />}
         {tab === "customers" && sensitiveUnlocked && <CustomersSection supabase={supabase} C={C} openCustomerId={openCustomerId} onOpened={() => setOpenCustomerId(null)} />}
         {tab === "loyalty"   && sensitiveUnlocked && <LoyaltyCenter supabase={supabase} C={C} />}
@@ -9230,12 +9242,27 @@ export default function App() {
   const [todayOrders, setTodayOrders] = useState([]);
   const [ordersHistory, setOrdersHistory] = useState([]); // archived past orders (~100 days)
   const [customers, setCustomers] = useState([]);
-  const [credit, setCredit] = useState([]);      // permanent credit ledger
-  // Always-current mirror of `credit`, so handlers can make idempotency
-  // decisions from the latest ledger without pulling `credit` into their
-  // dependency arrays (which would recreate them on every ledger change).
-  const creditRef = useRef(credit);
-  useEffect(() => { creditRef.current = credit; }, [credit]);
+  // Credit: one summary line per customer from the server
+  // ({ phone, name, tower, flat, balance, lastDate, entryCount }), not every
+  // ledger entry. A customer's entries load when the owner opens them.
+  const [credit, setCredit] = useState([]);
+  // Refreshes summary lines after a ledger change. Batched: many changes in a
+  // moment (e.g. a reconcile) become one request. No phones = everyone.
+  const creditRefresh = useRef({ timer: null, all: false, phones: new Set() });
+  const refreshCredit = useCallback((phones) => {
+    const r = creditRefresh.current;
+    if (!phones) r.all = true; else phones.forEach(p => { if (p) r.phones.add(p); });
+    clearTimeout(r.timer);
+    r.timer = setTimeout(async () => {
+      const all = r.all, ph = [...r.phones];
+      r.all = false; r.phones = new Set();
+      if (all) { const s = await loadCreditSummary(); if (s) setCredit(s); }
+      else if (ph.length) { const s = await loadCreditSummary(ph); if (s) setCredit(cur => mergeCreditSummary(cur, ph, s)); }
+    }, 400);
+  }, []);
+  // Owner signed in after the page loaded: fetch the credit summary now
+  // rather than waiting for the 30-minute safety-net reload.
+  useEffect(() => { if (ownerAuthed) refreshCredit(); }, [ownerAuthed, refreshCredit]);
   const customersRef = useRef(customers);
   useEffect(() => { customersRef.current = customers; }, [customers]);
   const [kitchenOpen, setKitchenOpen] = useState(true); // owner-controlled
@@ -9278,7 +9305,7 @@ export default function App() {
         loadTodayOrdersFromTable(today), // Stage 4: reads from `orders` table now, not app_data
         loadCustomersFromTable(), // Stage 6: reads from `customers` table now, not app_data
         load(KEYS.lastDate),
-        loadCreditFromTable(), // Stage 10: reads from `credit_ledger` table now, not app_data
+        loadCreditSummary(), // per-customer balances worked out on the server (staff only)
         load(KEYS.kitchenOpen),
         loadHistoryOrdersFromTable(today), // Stage 4: reads from `orders` table now, not app_data
         load(KEYS.poll),
@@ -9369,8 +9396,8 @@ export default function App() {
     // Everything else now lives in its own table — re-read those directly
     // rather than going through the stale app_data blobs.
     // History: only the last few days (full history was loaded at boot).
-    // Credit ledger: realtime applies each change as it happens, so the full
-    // ledger is re-read at most every CREDIT_FULL_RELOAD_MS as a safety net.
+    // Credit summary: realtime refreshes the changed customer as it happens, so
+    // the whole summary is re-read at most every CREDIT_FULL_RELOAD_MS as a safety net.
     const today = todayStr();
     const reloadCredit = Date.now() - lastCreditLoadRef.current >= CREDIT_FULL_RELOAD_MS;
     if (reloadCredit) lastCreditLoadRef.current = Date.now();
@@ -9378,7 +9405,7 @@ export default function App() {
       loadTodayOrdersFromTable(today),
       loadRecentHistoryOrdersFromTable(today),
       loadCustomersFromTable(),
-      reloadCredit ? loadCreditFromTable() : Promise.resolve(null),
+      reloadCredit ? loadCreditSummary() : Promise.resolve(null),
       loadContactMessagesFromTable(),
       loadPollResponsesFromTable(),
     ]);
@@ -9439,7 +9466,10 @@ export default function App() {
         setCustomers(current => [...current.filter(x => x.phone !== c.phone), c]);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "credit_ledger" }, async (payload) => {
-        setCredit(current => applyCreditRowChange(current, payload, customersRef.current));
+        // Re-read that customer's summary line. DELETE events carry only the
+        // entry id (no phone), so those refresh the whole (small) summary.
+        const phone = payload.new?.phone || payload.old?.phone;
+        refreshCredit(payload.eventType === "DELETE" || !phone ? null : [phone]);
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "contact_messages" }, async () => {
         const rows = await loadContactMessagesFromTable();
@@ -9839,19 +9869,13 @@ export default function App() {
     if (nextStatus === "delivered") {
       const orderDetails = order.items.map(i => `${i.name}×${i.qty}`).join(", ");
 
-      // ── Build the new entries FIRST, outside any setState updater. ──
-      // These used to be created inside the setCredit() updater and read on
-      // the line after it. React does not run an updater synchronously when
-      // setState is called — it queues it and runs it during render — so the
-      // list was almost always still empty when the table write executed, and
-      // the debit never reached `credit_ledger`. It showed in the UI until the
-      // next refresh or realtime reload, then silently vanished.
-      const current = creditRef.current || [];
-      const pending = []; // [phone, entry, displayFields]
-
-      const debitDone = (current.find(c => c.phone === order.phone)?.entries || [])
-        .some(e => e.id === "dlv:" + order.id);
-      if (!debitDone) {
+      // ── Build the entries, write them, then refresh the summary lines. ──
+      // Duplicate guard: the ids are deterministic ("dlv:"/"ref:" + order id)
+      // and the write skips any id that already exists, so the database
+      // itself guarantees one debit (and one referral credit) per order —
+      // the dashboard no longer keeps every ledger entry in memory to check.
+      const pending = []; // [phone, entry]
+      {
         pending.push([order.phone, {
           // Deterministic id: an upsert on the same order can never create a
           // second row, even if local state was stale when we decided to write.
@@ -9880,9 +9904,7 @@ export default function App() {
       if (order.referrerPhone && order.referrerRewardPending) {
         const rewardAmt = Math.max(0, Number(referralConfig?.referrerReward) || 0);
         const rewardEntryId = "ref:" + order.id;
-        const alreadyPaid = (current.find(c => c.phone === order.referrerPhone)?.entries || [])
-          .some(e => e.id === rewardEntryId);
-        if (rewardAmt > 0 && !alreadyPaid) {
+        if (rewardAmt > 0) {
           pending.push([order.referrerPhone, {
             id: rewardEntryId,
             orderId: order.id, // real order id — satisfies the FK constraint
@@ -9895,28 +9917,11 @@ export default function App() {
       }
 
       if (pending.length) {
-        // The updater is now pure — it only merges the already-built entries.
-        setCredit(prev => {
-          let next = prev;
-          for (const [phone, entry, meta] of pending) {
-            const idx = next.findIndex(c => c.phone === phone);
-            if (idx >= 0) {
-              // Dedup by id only — orderId is no longer unique per entry
-              // (a debit and its referral credit can now share the same
-              // real orderId while living on different customers' ledgers).
-              if (next[idx].entries.some(e => e.id === entry.id)) continue;
-              next = next.map((c, i) => i === idx ? { ...c, entries: [...c.entries, entry] } : c);
-            } else {
-              next = [...next, { phone, name: meta.name, tower: meta.tower, flat: meta.flat, entries: [entry] }];
-            }
-          }
-          return next;
-        });
-        // Runs unconditionally now, not as a side effect of an updater.
-        await Promise.all(pending.map(([phone, entry]) => saveCreditEntriesToTable(phone, [entry])));
+        await Promise.all(pending.map(([phone, entry]) => saveCreditEntriesToTable(phone, [entry], { skipExisting: true })));
+        refreshCredit(pending.map(([phone]) => phone));
       }
     }
-  }, [todayOrders, referralConfig]);
+  }, [todayOrders, referralConfig, refreshCredit]);
 
   // TEMP-BATCH-BOARD START (handleAdvanceOrders — only the Batch board uses it)
   // Bulk status move for the Batch board: Preparing → Ready, or
@@ -10023,120 +10028,57 @@ export default function App() {
   const handleAddCredit = useCallback(async (phone, entry) => {
     if (!phone) return;
     const newEntry = { id: genId(), date: new Date().toISOString(), ...entry };
+    // Show the new balance at once; the server line replaces it a moment later.
+    const delta = (newEntry.type === "debit" ? 1 : -1) * (Number(newEntry.amount) || 0);
     setCredit(prev => {
-      // Previously this used prev.map(), so if the phone had no ledger record
-      // in local state the row was written to the table but never appeared in
-      // the UI until a reload. Now an absent phone gets a record created.
       if (prev.some(c => c.phone === phone)) {
-        return prev.map(c => c.phone === phone ? { ...c, entries: [...c.entries, newEntry] } : c);
+        return prev.map(c => c.phone === phone
+          ? { ...c, balance: c.balance + delta, lastDate: newEntry.date, entryCount: c.entryCount + 1 } : c);
       }
       const cust = customersRef.current.find(c => c.phone === phone);
-      return [...prev, {
-        phone,
-        name: cust?.name || "",
-        tower: cust?.tower || "",
-        flat: cust?.flat || "",
-        entries: [newEntry],
-      }];
+      return [...prev, { phone, name: cust?.name || "", tower: cust?.tower || "", flat: cust?.flat || "",
+        balance: delta, lastDate: newEntry.date, entryCount: 1 }];
     });
     await saveCreditEntriesToTable(phone, [newEntry]);
-  }, []);
+    refreshCredit([phone]);
+  }, [refreshCredit]);
 
   const handleDeleteCreditEntry = useCallback(async (phone, entryId) => {
-    setCredit(prev => prev.map(c => c.phone === phone ? { ...c, entries: c.entries.filter(e => e.id !== entryId) } : c));
     await deleteCreditEntryRow(entryId);
-  }, []);
+    refreshCredit([phone]);
+  }, [refreshCredit]);
 
+  // Removes every row for this phone; the customer's summary line goes too.
   const handleResetCreditCustomer = useCallback(async (phone) => {
-    // deleteCreditForPhone removes every row for this phone, and
-    // loadCreditFromTable only rebuilds phones that still have rows — so the
-    // customer disappears on the next reload. Drop them locally too, rather
-    // than leaving a zero-entry record that reality doesn't match.
     setCredit(prev => prev.filter(c => c.phone !== phone));
     await deleteCreditForPhone(phone);
-  }, []);
+    refreshCredit([phone]);
+  }, [refreshCredit]);
 
   const handleDeleteCreditCustomer = useCallback(async (phone) => {
     setCredit(prev => prev.filter(c => c.phone !== phone));
     await deleteCreditForPhone(phone);
+    refreshCredit([phone]);
+  }, [refreshCredit]);
+
+  // ── Reconcile Credit Ledger (server) ──
+  // Checked against ALL orders on the server, not the orders this dashboard has
+  // loaded (it only loads recent history — the old in-browser version would
+  // have deleted every older delivery debit). Removes only a second debit for
+  // the same order, or a debit for an order that's no longer delivered; never
+  // adds or rewrites entries. Removed rows are backed up (credit_reconcile_backup).
+  const handlePreviewReconcile = useCallback(async () => {
+    try {
+      const { data, error } = await supabase.rpc("staff_credit_reconcile", { p_apply: false });
+      if (error) { notifyStorageError("load", "reconcile preview", error); return null; }
+      return data;
+    } catch (err) { notifyStorageError("load", "reconcile preview", err); return null; }
   }, []);
-
-  // ── Reconcile Credit Ledger ──
-  // Rebuilds auto-debit entries from actual delivered orders (today + history).
-  // Removes duplicate "Order delivered" entries created before the idempotency
-  // fix. Manual entries (payments, adjustments) are preserved intact.
   const handleReconcileCredit = useCallback(async () => {
-    const today = todayStr();
-    const allOrders = [
-      ...(todayOrders || []).filter(o => o.date === today),
-      ...(ordersHistory || []),
-    ];
-    const deliveredOrders = allOrders.filter(o => o.status === "delivered");
-
-    // Group delivered orders by phone
-    const ordersByPhone = new Map();
-    for (const o of deliveredOrders) {
-      if (!ordersByPhone.has(o.phone)) ordersByPhone.set(o.phone, []);
-      ordersByPhone.get(o.phone).push(o);
-    }
-
-    const makeDebit = (o) => ({
-      // Deterministic, matching the live delivery-flow id ("dlv:"+orderId).
-      // Keeping these consistent means the delivery flow's own duplicate
-      // guard still recognises a reconciled debit as already-existing, so
-      // the two code paths can never together produce two debit rows for
-      // the same order.
-      id: "dlv:" + o.id,
-      orderId: o.id,
-      date: o.createdAt || new Date().toISOString(),
-      type: "debit",
-      amount: o.total,
-      note: "Order delivered",
-      orderDetails: (o.items || []).map(i => `${i.name}×${i.qty}`).join(", "),
-    });
-
-    const newCredit = [];
-    const seenPhones = new Set();
-
-    // Rebuild for existing customers, preserving manual entries
-    for (const cust of credit || []) {
-      seenPhones.add(cust.phone);
-      // Manual entries = anything that isn't an auto-debit from a delivered order
-      const manualEntries = (cust.entries || []).filter(e => e.note !== "Order delivered");
-      const custOrders = ordersByPhone.get(cust.phone) || [];
-      const autoDebits = custOrders.map(makeDebit);
-      // Drop customers with zero entries after reconcile
-      if (manualEntries.length > 0 || autoDebits.length > 0) {
-        newCredit.push({
-          phone: cust.phone,
-          name: cust.name,
-          tower: cust.tower,
-          flat: cust.flat,
-          entries: [...autoDebits, ...manualEntries],
-        });
-      }
-    }
-
-    // Add customers who have delivered orders but no credit record yet
-    for (const [phone, custOrders] of ordersByPhone.entries()) {
-      if (seenPhones.has(phone)) continue;
-      const firstOrder = custOrders[0];
-      newCredit.push({
-        phone,
-        name: firstOrder.customerName,
-        tower: firstOrder.tower,
-        flat: firstOrder.flat,
-        entries: custOrders.map(makeDebit),
-      });
-    }
-
-    setCredit(newCredit);
-    await Promise.all(newCredit.map(c => replaceAllCreditEntries(c.phone, c.entries)));
-    // Also clear phones that dropped out entirely (zero entries after reconcile)
-    const newPhones = new Set(newCredit.map(c => c.phone));
-    const droppedPhones = (credit || []).map(c => c.phone).filter(p => !newPhones.has(p));
-    await Promise.all(droppedPhones.map(p => deleteCreditForPhone(p)));
-  }, [credit, todayOrders, ordersHistory]);
+    const { error } = await supabase.rpc("staff_credit_reconcile", { p_apply: true });
+    if (error) { notifyStorageError("save", "reconcile", error); throw error; }
+    refreshCredit();
+  }, [refreshCredit]);
 
   const handleResetAllData = useCallback(async () => {
     // Wipe transactional data; keep menu + kitchen settings
@@ -10240,6 +10182,7 @@ export default function App() {
           onResetCreditCustomer={handleResetCreditCustomer}
           onDeleteCreditCustomer={handleDeleteCreditCustomer}
           onReconcileCredit={handleReconcileCredit}
+          onPreviewReconcile={handlePreviewReconcile}
           onToggleKitchen={handleToggleKitchen}
           onPauseKitchen={handlePauseKitchen}
           onExtendPause={handleExtendPause}
