@@ -2976,7 +2976,7 @@ function RewardsPopup({ onClose, live = false, onOpen }) {
         <img src={live ? "/rewards-popup-signin.jpg" : "/rewards-popup.jpg"} alt={live ? REWARDS_LIVE_ALT : REWARDS_ALT} width={720} height={1004}
           style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
         <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
-        <button type="button" aria-label={live ? "Start earning: open My Homely" : "Got it"} onClick={live && onOpen ? onOpen : onClose} style={{ ...hit, left: "5%", right: "5%", top: "87%", height: "8%" }} />
+        <button type="button" aria-label={live ? "Sign in and start earning: open My Homely" : "Got it"} onClick={live && onOpen ? onOpen : onClose} style={{ ...hit, left: "5%", right: "5%", top: "87%", height: "8%" }} />
       </div>
     </div>
   );
