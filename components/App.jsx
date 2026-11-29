@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
+import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
+import { LoyaltyCenter } from "./LoyaltyCenter";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -103,10 +105,18 @@ const KEYS = {
 // and auto-refreshes it, so we just ask it for the current session
 // instead of maintaining our own expiry logic.
 // ─────────────────────────────────────────────
+// Customers sign in through the same Supabase Auth client (phone + password),
+// so "has a session" no longer means "is the owner". Staff is the role
+// claim set server-side in app_metadata — the database's is_staff() checks
+// the same claim, so the UI and RLS always agree.
+function isStaffSession(session) {
+  return session?.user?.app_metadata?.role === "staff";
+}
+
 async function getOwnerSession() {
   try {
     const { data } = await supabase.auth.getSession();
-    return !!data?.session;
+    return isStaffSession(data?.session);
   } catch {
     return false;
   }
@@ -114,7 +124,10 @@ async function getOwnerSession() {
 
 async function clearOwnerSession() {
   try {
-    await supabase.auth.signOut();
+    // Only ever sign out a staff session — leaving the owner route must not
+    // log a customer out of My Homely.
+    const { data } = await supabase.auth.getSession();
+    if (isStaffSession(data?.session)) await supabase.auth.signOut();
   } catch {}
 }
 
@@ -153,7 +166,10 @@ function phoneMatchesReferralCode(phone, code) {
 //   - Promo code (case-insensitive) wins if it matches an active entry
 //   - Referral: cannot self-refer; new customer must NOT have ordered before
 //   - Min-order enforced if the code / config specifies it
-function resolvePromoOrReferral({ codeText, promoCodes = [], referralConfig, customers = [], phone, cartTotal }) {
+// `referralCheck` is the server's answer from check_referral_code for this
+// code + phone. Visitors can't read the customers list (RLS), so for them the
+// referrer is only known through that check.
+function resolvePromoOrReferral({ codeText, promoCodes = [], referralConfig, customers = [], phone, cartTotal, referralCheck = null }) {
   const raw = (codeText || "").trim();
   if (!raw) return { ok: true, discount: 0, kind: "none" };
   const upper = raw.toUpperCase();
@@ -181,8 +197,14 @@ function resolvePromoOrReferral({ codeText, promoCodes = [], referralConfig, cus
   const rc = referralConfig && referralConfig.enabled !== false ? referralConfig : null;
   if (rc && /^HT\d{8}$/i.test(upper)) {
     // Find referrer by matching last-8 of phone
-    const referrer = (customers || []).find(c => getReferralCode(c.phone) === upper && (c.totalOrders || 0) >= 1);
-    if (!referrer) return { ok: false, error: "Referral code not recognised" };
+    let referrer = (customers || []).find(c => getReferralCode(c.phone) === upper && (c.totalOrders || 0) >= 1);
+    if (!referrer) {
+      const checked = referralCheck && referralCheck.code === upper && referralCheck.phone === phone ? referralCheck : null;
+      if (!checked || checked.pending) return { ok: false, pending: true, error: "Checking code…" };
+      if (!checked.ok) return { ok: false, error: checked.error || "Referral code not recognised" };
+      // place_order looks the referrer up itself and stores it on the order.
+      referrer = { phone: null, name: checked.referrerName || "a friend" };
+    }
     // Prevent self-referral
     if (phone && phoneMatchesReferralCode(phone, upper)) {
       return { ok: false, error: "You can't use your own referral code" };
@@ -1183,6 +1205,11 @@ const GlobalStyle = () => (
     @keyframes fadeIn { from { opacity:0; } to { opacity:1; } }
     .modal-sheet { background: ${C.white}; border-radius: 20px 20px 0 0; width: 100%; max-width: 520px; padding: 28px 24px 36px; animation: slideUp 0.28s ease; max-height: 92vh; overflow-y: auto; }
     @keyframes slideUp { from { transform: translateY(60px); opacity:0; } to { transform: translateY(0); opacity:1; } }
+    /* Customer pop-ups (ht-center) open in the middle of the screen on laptops, same breakpoint as isDesktop */
+    @media (min-width: 768px) {
+      .modal-backdrop.ht-center { align-items: center; padding: 24px; }
+      .modal-backdrop.ht-center .modal-sheet { border-radius: 20px; max-height: 90vh; box-shadow: 0 24px 60px rgba(26,18,8,0.3); }
+    }
     .order-track-step { display: flex; align-items: center; gap: 12px; padding: 10px 0; }
     .track-circle { width: 32px; height: 32px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 14px; flex-shrink: 0; }
     .track-line { width: 2px; height: 20px; margin-left: 15px; }
@@ -1195,10 +1222,60 @@ const GlobalStyle = () => (
 // ─────────────────────────────────────────────
 // CUSTOMER DETAILS POPUP (bottom sheet)
 // ─────────────────────────────────────────────
-function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialInstructions, promoCodes = [], referralConfig, customers = [], onConfirm, onClose }) {
-  const [form, setForm] = useState({ name: "", phone: "", tower: "", flat: "" });
+// `account` (signed-in My Homely customer): prefills the form, locks the
+// verified phone, and offers their Homely Points / free-meal vouchers.
+// The server (place_order) re-checks every reward; amounts shown here are
+// the same calculation, for display.
+function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialInstructions, promoCodes = [], referralConfig, customers = [], account = null, onSignIn, onConfirm, onClose, wide = false }) {
+  const prof = account?.profile || null;
+  const [form, setForm] = useState({
+    name: prof?.name || "", phone: account?.phone || "", tower: prof?.tower || "", flat: prof?.flat || "",
+  });
+  const [deliveryInstructions, setDeliveryInstructions] = useState(prof?.deliveryInstructions || "");
   const [errors, setErrors] = useState({});
   const [promoText, setPromoText] = useState("");
+  const loyalty = account?.rewards?.loyalty;
+  const cartVariants = new Set(Object.keys(cart).map(cartVariant).filter(Boolean));
+  const usableVouchers = (loyalty?.vouchers || []).filter(v => v.status === "available" && cartVariants.has(v.variant));
+  const [voucherId, setVoucherId] = useState("");
+  const [usePoints, setUsePoints] = useState(false);
+  // Signed out: only offer "Sign in to use your points" while loyalty is on.
+  const [guestLoyaltyOn, setGuestLoyaltyOn] = useState(false);
+  useEffect(() => {
+    if (account) return;
+    let alive = true;
+    supabase.rpc("loyalty_enabled").then(({ data, error }) => { if (alive && !error) setGuestLoyaltyOn(data === true); });
+    return () => { alive = false; };
+  }, [!!account]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Signed in from the rewards box mid-checkout: lock the verified phone and
+  // fill only what the customer hasn't typed yet.
+  useEffect(() => {
+    if (!account?.phone) return;
+    setForm(p => ({
+      name: p.name || prof?.name || "", phone: account.phone,
+      tower: p.tower || prof?.tower || "", flat: p.flat || prof?.flat || "",
+    }));
+    setErrors(p => ({ ...p, phone: "" }));
+    if (prof?.deliveryInstructions) setDeliveryInstructions(d => d || prof.deliveryInstructions);
+  }, [account?.phone, prof]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Referral codes are checked on the server (debounced) — see check_referral_code.
+  const [referralCheck, setReferralCheck] = useState(null);
+  useEffect(() => {
+    const code = promoText.trim().toUpperCase();
+    const phone = form.phone.trim();
+    if (!/^HT\d{8}$/.test(code) || (referralConfig && referralConfig.enabled === false)) { setReferralCheck(null); return; }
+    if ((customers || []).some(c => getReferralCode(c.phone) === code)) { setReferralCheck(null); return; }
+    let alive = true;
+    setReferralCheck({ code, phone, pending: true });
+    const t = setTimeout(async () => {
+      const { data, error } = await supabase.rpc("check_referral_code", { p_code: code, p_phone: phone });
+      if (!alive) return;
+      setReferralCheck(error
+        ? { code, phone, ok: false, error: "Couldn't check the code — please try again" }
+        : { code, phone, ...(data || { ok: false }) });
+    }, 400);
+    return () => { alive = false; clearTimeout(t); };
+  }, [promoText, form.phone, referralConfig?.enabled, customers.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // Live-resolved promo/referral result; recomputed whenever inputs change.
   // ok:true + discount==0 (no code entered) is the neutral state.
   const promoResult = resolvePromoOrReferral({
@@ -1208,8 +1285,44 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
     customers,
     phone: form.phone.trim(),
     cartTotal,
+    referralCheck,
   });
-  const discount = promoResult.ok ? promoResult.discount : 0;
+  const codeDiscount = promoResult.ok ? promoResult.discount : 0;
+  // Free meal: one unit of that meal at today's price.
+  const voucher = usableVouchers.find(v => v.id === voucherId) || null;
+  const voucherUnitPrice = voucher
+    ? Math.max(0, ...Object.keys(cart).filter(id => cartVariant(id) === voucher.variant)
+        .map(id => menuItems.find(i => i.id === id)?.price || 0))
+    : 0;
+  const voucherDiscount = Math.min(voucherUnitPrice, Math.max(0, cartTotal - codeDiscount));
+  // Points: capped by balance, and by maxRedeemPct of what's left to pay —
+  // or, in "sides" mode, by the Sweet / Raita of the day in the cart.
+  const pointValue = Number(loyalty?.pointValue) || 0;
+  const pointsBalance = Number(loyalty?.balance) || 0;
+  const minRedeem = Number(loyalty?.minRedeem) || 0;
+  const pointsOnSides = loyalty?.redeemOn === "sides";
+  const sidesTotal = Object.entries(cart)
+    .filter(([id]) => id === "extra-raita" || id === "extra-sweet")
+    .reduce((s, [id, qty]) => s + (menuItems.find(i => i.id === id)?.price || 0) * qty, 0);
+  const hasPoints = !!(loyalty?.enabled && pointValue > 0 && pointsBalance > 0 && pointsBalance >= minRedeem);
+  const payableBeforePoints = Math.max(0, cartTotal - codeDiscount - voucherDiscount);
+  // Sides mode: only the sides' share of what's left after a promo code.
+  const pointsCap = pointsOnSides
+    ? Math.floor(Math.min(cartTotal > 0 ? sidesTotal * (cartTotal - codeDiscount) / cartTotal : 0, payableBeforePoints) + 1e-9)
+    : Math.floor(payableBeforePoints * Math.min(100, Math.max(0, loyalty?.maxRedeemPct ?? 100)) / 100 + 1e-9);
+  // 1e-9: e.g. 21 / 0.7 is 30.000000000000004 in JS, which would ceil to 31.
+  const maxPointsDiscount = hasPoints ? Math.max(0, Math.min(Math.floor(pointsBalance * pointValue + 1e-9), pointsCap)) : 0;
+  const maxPointsToUse = maxPointsDiscount > 0 ? Math.min(pointsBalance, Math.ceil(maxPointsDiscount / pointValue - 1e-9)) : 0;
+  // The server refuses fewer than minRedeem points, so hide the option then.
+  const canUsePoints = maxPointsToUse > 0 && maxPointsToUse >= minRedeem;
+  const pointsDiscount = usePoints && canUsePoints ? maxPointsDiscount : 0;
+  const pointsToUse = pointsDiscount > 0 ? maxPointsToUse : 0;
+  const pointsHint = !hasPoints || canUsePoints ? ""
+    : pointsOnSides && sidesTotal <= 0 ? `Add a Sweet or Raita to pay for it with your ${pointsBalance} Homely Points.`
+    : `Homely Points can be used from ${minRedeem} points — this order can take only ${maxPointsToUse}.`;
+  // Not enough points yet: show how far they are from the minimum.
+  const belowMinRedeem = !!(loyalty?.enabled && pointValue > 0 && minRedeem > 0 && pointsBalance < minRedeem);
+  const discount = codeDiscount + voucherDiscount + pointsDiscount;
   const finalTotal = Math.max(0, cartTotal - discount);
 
   const validate = () => {
@@ -1245,7 +1358,16 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
       date: todayStr(),
       createdAt: new Date().toISOString(),
     };
-    if (promoResult.ok && discount > 0) {
+    if (deliveryInstructions.trim()) order.deliveryInstructions = deliveryInstructions.trim().slice(0, 300);
+    if (voucher) order.voucherId = voucher.id;
+    if (pointsToUse > 0) order.redeemPoints = pointsToUse;
+    if (discount > 0) {
+      const labels = [];
+      if (voucher) labels.push(voucher.label);
+      if (pointsToUse > 0) labels.push(`${pointsToUse} Homely Points`);
+      if (labels.length) order.promoLabel = labels.join(" + ");
+    }
+    if (promoResult.ok && codeDiscount > 0) {
       if (promoResult.kind === "promo") {
         order.promoCode = promoResult.promoCode;
         order.promoLabel = promoResult.description || promoResult.promoCode;
@@ -1260,19 +1382,32 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   };
 
   return (
-    <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="modal-sheet">
-        {/* Handle */}
-        <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
+    <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+      {/* Laptop (wide): a centred window — delivery details on the left; items, rewards, code, total and Confirm on the right */}
+      <div className="modal-sheet" style={wide ? { maxWidth: 880, padding: "30px 32px 28px", position: "relative" } : undefined}>
+        {wide ? (
+          <button onClick={onClose} aria-label="Close" style={{ position: "absolute", top: 18, right: 18, width: 36, height: 36, borderRadius: "50%", border: `1.5px solid ${C.border}`, background: C.white, color: C.inkMid, fontSize: 15, cursor: "pointer" }}>✕</button>
+        ) : (
+          /* Handle */
+          <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
+        )}
 
-        <h2 style={{ fontSize: 18, fontWeight: 800, color: C.ink, marginBottom: 4 }}>Almost there!</h2>
-        <p style={{ fontSize: 13, color: C.inkMid, marginBottom: 20 }}>Tell us where to deliver your order</p>
+        <h2 style={wide
+          ? { fontFamily: "'Playfair Display', Georgia, serif", fontSize: 26, fontWeight: 800, color: HC.brown, marginBottom: 4 }
+          : { fontSize: 18, fontWeight: 800, color: C.ink, marginBottom: 4 }}>Almost there!</h2>
+        <p style={{ fontSize: wide ? 14 : 13, color: C.inkMid, marginBottom: wide ? 22 : 20 }}>Tell us where to deliver your order</p>
 
-        {/* Order summary mini */}
-        <div style={{ background: C.saffronLight, borderRadius: 10, padding: "10px 14px", marginBottom: 20, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: 13, color: C.inkMid }}>{cartCount} item{cartCount > 1 ? "s" : ""} in cart</span>
-          <span style={{ fontSize: 16, fontWeight: 800, color: C.saffron }}>₹{cartTotal}</span>
-        </div>
+        <div style={wide ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 32 } : undefined}>
+        <div style={wide ? { paddingRight: 32, borderRight: `1px dashed ${HC.dash}` } : undefined}>
+
+        {/* Order summary mini (phones; laptops list the items on the right) */}
+        {!wide && (
+          <div style={{ background: C.saffronLight, borderRadius: 10, padding: "10px 14px", marginBottom: 20, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span style={{ fontSize: 13, color: C.inkMid }}>{cartCount} item{cartCount > 1 ? "s" : ""} in cart</span>
+            <span style={{ fontSize: 16, fontWeight: 800, color: C.saffron }}>₹{cartTotal}</span>
+          </div>
+        )}
+        {wide && <h3 style={{ fontSize: 15, fontWeight: 800, color: C.ink, marginBottom: 12 }}>Delivery details</h3>}
 
         <div style={{ display: "grid", gap: 12 }}>
           {/* Name */}
@@ -1297,9 +1432,11 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
               type="tel"
               maxLength={10}
               value={form.phone}
-              onChange={e => { setForm(p => ({ ...p, phone: e.target.value })); setErrors(p => ({ ...p, phone: "" })); }}
-              style={errors.phone ? { borderColor: C.red } : {}}
+              readOnly={!!account?.phone}
+              onChange={e => { if (account?.phone) return; setForm(p => ({ ...p, phone: e.target.value })); setErrors(p => ({ ...p, phone: "" })); }}
+              style={{ ...(errors.phone ? { borderColor: C.red } : {}), ...(account?.phone ? { background: C.saffronLight, color: C.inkMid } : {}) }}
             />
+            {account?.phone && <p style={{ fontSize: 11, color: C.inkLight, marginTop: 3 }}>Verified · from My Homely</p>}
             {errors.phone && <p style={{ fontSize: 11, color: C.red, marginTop: 3 }}>{errors.phone}</p>}
           </div>
 
@@ -1330,7 +1467,97 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
               {errors.flat && <p style={{ fontSize: 11, color: C.red, marginTop: 3 }}>{errors.flat}</p>}
             </div>
           </div>
+
+          {account && (
+            <div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: C.inkMid, display: "block", marginBottom: 4 }}>
+                Delivery instructions <span style={{ color: C.inkLight, fontWeight: 400 }}>(optional)</span>
+              </label>
+              <input
+                className="ht-input"
+                placeholder="e.g. Leave with the guard"
+                value={deliveryInstructions}
+                maxLength={300}
+                onChange={e => setDeliveryInstructions(e.target.value)}
+              />
+            </div>
+          )}
         </div>
+        </div>
+
+        <div>
+        {wide && (
+          <>
+            <h3 style={{ fontSize: 15, fontWeight: 800, color: C.ink, marginBottom: 8 }}>Your order</h3>
+            <div style={{ background: C.cream, border: `1px solid ${C.border}`, borderRadius: 12, padding: "6px 16px" }}>
+              {Object.entries(cart).filter(([, q]) => q > 0).map(([id, q]) => {
+                const item = menuItems.find(i => i.id === id);
+                if (!item) return null;
+                return (
+                  <div key={id} style={{ display: "flex", justifyContent: "space-between", gap: 12, padding: "8px 0", borderBottom: `1px solid ${C.border}`, fontSize: 13.5, color: C.ink }}>
+                    <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{item.name} × {q}</span>
+                    <b style={{ whiteSpace: "nowrap" }}>₹{item.price * q}</b>
+                  </div>
+                );
+              })}
+              <div style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", fontSize: 13.5, fontWeight: 800, color: C.ink }}>
+                <span>{cartCount} item{cartCount > 1 ? "s" : ""}</span><span style={{ color: C.saffron }}>₹{cartTotal}</span>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* My Homely rewards — signed out: a nudge to sign in */}
+        {!account && onSignIn && guestLoyaltyOn && (
+          <div style={{ marginTop: 14, padding: "12px 14px", background: "#F7F0FA", border: "1px solid #E1BEE7", borderRadius: 10 }}>
+            <div style={{ fontSize: 12, fontWeight: 800, color: "#6A1B9A", marginBottom: 6 }}>🎁 Your rewards</div>
+            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>Have Homely Points? Sign in to use them on this order.</div>
+            <button type="button" onClick={onSignIn} style={{ marginTop: 8, border: "none", borderRadius: 8, padding: "7px 16px", background: C.saffron, color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>
+              Sign in
+            </button>
+            <div style={{ fontSize: 11, color: C.inkLight, marginTop: 8 }}>New to Homely? Sign in and this order starts earning points.</div>
+          </div>
+        )}
+
+        {account && (usableVouchers.length > 0 || canUsePoints || pointsHint || belowMinRedeem) && (
+          <div style={{ marginTop: 14, padding: "12px 14px", background: "#F7F0FA", border: "1px solid #E1BEE7", borderRadius: 10 }}>
+            <div style={{ fontSize: 12, fontWeight: 800, color: "#6A1B9A", marginBottom: 6 }}>🎁 Your rewards</div>
+            {belowMinRedeem && (
+              <div style={{ padding: "2px 0 4px" }}>
+                <div style={{ fontSize: 13, color: C.ink }}>You have <b>{pointsBalance} point{pointsBalance === 1 ? "" : "s"}</b>. You can use them from {minRedeem}.</div>
+                <div style={{ height: 7, background: "#EBD9F2", borderRadius: 4, overflow: "hidden", margin: "8px 0 4px" }}>
+                  <div style={{ width: `${Math.min(100, Math.round(pointsBalance / minRedeem * 100))}%`, height: "100%", background: "#8E44AD", borderRadius: 4 }} />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: C.inkMid }}>
+                  <span>{pointsBalance} / {minRedeem}</span><span>{minRedeem - pointsBalance} to go</span>
+                </div>
+              </div>
+            )}
+            {usableVouchers.map(v => (
+              <label key={v.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 13, color: C.ink, cursor: "pointer" }}>
+                <input type="checkbox" checked={voucherId === v.id} onChange={() => setVoucherId(id => id === v.id ? "" : v.id)} style={{ accentColor: C.saffron, width: 16, height: 16 }} />
+                <span style={{ flex: 1 }}>{v.label}</span>
+                {voucherId === v.id && <span style={{ fontWeight: 700, color: "#2E7D32" }}>−₹{voucherDiscount}</span>}
+              </label>
+            ))}
+            {canUsePoints && (
+              <label style={{ display: "flex", alignItems: "center", gap: 8, padding: "5px 0", fontSize: 13, color: C.ink, cursor: "pointer" }}>
+                <input type="checkbox" checked={usePoints} onChange={() => setUsePoints(u => !u)} style={{ accentColor: C.saffron, width: 16, height: 16 }} />
+                <span style={{ flex: 1 }}>Use Homely Points <span style={{ color: C.inkLight }}>({pointsBalance} available)</span></span>
+                {usePoints
+                  ? <span style={{ fontWeight: 700, color: "#2E7D32" }}>{pointsToUse} pts · −₹{pointsDiscount}</span>
+                  : <span style={{ fontSize: 12, color: C.inkMid }}>Save ₹{maxPointsDiscount}</span>}
+              </label>
+            )}
+            {canUsePoints && pointsOnSides && (
+              <div style={{ fontSize: 11, color: C.inkLight, marginTop: 2 }}>Points pay for the Sweet / Raita in your cart.</div>
+            )}
+            {canUsePoints && !pointsOnSides && loyalty.maxRedeemPct < 100 && (
+              <div style={{ fontSize: 11, color: C.inkLight, marginTop: 2 }}>Points can pay up to {loyalty.maxRedeemPct}% of an order.</div>
+            )}
+            {pointsHint && <div style={{ fontSize: 12, color: C.inkMid, padding: "4px 0" }}>{pointsHint}</div>}
+          </div>
+        )}
 
         {/* Promo / Referral code */}
         <div style={{ marginTop: 14 }}>
@@ -1344,13 +1571,13 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
             onChange={e => { setPromoText(e.target.value.toUpperCase()); setErrors(p => ({ ...p, promo: "" })); }}
             style={{ textTransform: "uppercase", ...(errors.promo ? { borderColor: C.red } : {}) }}
           />
-          {promoText.trim() && promoResult.ok && discount > 0 && (
+          {promoText.trim() && promoResult.ok && codeDiscount > 0 && (
             <p style={{ fontSize: 12, color: "#2E7D32", marginTop: 4, fontWeight: 600 }}>
-              ✓ {promoResult.description || "Code applied"} — you save ₹{discount}
+              ✓ {promoResult.description || "Code applied"} — you save ₹{codeDiscount}
             </p>
           )}
           {promoText.trim() && !promoResult.ok && (
-            <p style={{ fontSize: 11, color: C.red, marginTop: 3 }}>{promoResult.error || "Invalid code"}</p>
+            <p style={{ fontSize: 11, color: promoResult.pending ? C.inkLight : C.red, marginTop: 3 }}>{promoResult.error || "Invalid code"}</p>
           )}
           {errors.promo && !promoText.trim() && (
             <p style={{ fontSize: 11, color: C.red, marginTop: 3 }}>{errors.promo}</p>
@@ -1363,21 +1590,36 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: C.inkMid, marginBottom: 2 }}>
               <span>Subtotal</span><span>₹{cartTotal}</span>
             </div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#2E7D32", marginBottom: 4 }}>
-              <span>Discount</span><span>−₹{discount}</span>
-            </div>
+            {codeDiscount > 0 && (
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#2E7D32", marginBottom: 2 }}>
+                <span>Discount</span><span>−₹{codeDiscount}</span>
+              </div>
+            )}
+            {voucherDiscount > 0 && (
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#2E7D32", marginBottom: 2 }}>
+                <span>{voucher.label}</span><span>−₹{voucherDiscount}</span>
+              </div>
+            )}
+            {pointsDiscount > 0 && (
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#2E7D32", marginBottom: 2 }}>
+                <span>Homely Points ({pointsToUse})</span><span>−₹{pointsDiscount}</span>
+              </div>
+            )}
+            <div style={{ height: 2 }} />
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, fontWeight: 800, color: C.ink }}>
               <span>You pay</span><span>₹{finalTotal}</span>
             </div>
           </div>
         )}
 
-        <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: 24 }} onClick={handleConfirm}>
+        <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: wide ? 18 : 24 }} onClick={handleConfirm}>
           ✓ Confirm Order · ₹{finalTotal}
         </button>
         <button className="ht-btn btn-ghost btn-full btn-sm" style={{ marginTop: 8 }} onClick={onClose}>
           Cancel
         </button>
+        </div>
+        </div>
       </div>
     </div>
   );
@@ -1439,7 +1681,7 @@ function ContactUsModal({ contactInfo, onSubmitMessage, onClose }) {
   );
 
   return (
-    <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal-sheet">
         <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
         <h2 style={{ fontSize: 18, fontWeight: 800, color: C.ink, marginBottom: 4 }}>Contact Us</h2>
@@ -1634,7 +1876,8 @@ function VegDishIcon({ variant = "royal", size = 34 }) {
   );
 }
 
-function TodaysDishes({ planConfig }) {
+// wide (laptop): sabjis in one row, the four sides in one row.
+function TodaysDishes({ planConfig, wide = false }) {
   const isToday = !!planConfig && planConfig.date === todayStr();
   const sabjis = isToday ? (planConfig.sabjis || []).filter(s => s && s.name && s.name.trim()) : [];
   const one = (v) => (isToday && typeof v === "string" && v.trim() ? [v.trim()] : []);
@@ -1658,11 +1901,29 @@ function TodaysDishes({ planConfig }) {
   const dishLabel = { fontSize: 10.5, fontWeight: 800, color: HC.orangeDeep, letterSpacing: 0.8, textTransform: "uppercase" };
   const dishName = { fontSize: 15, fontWeight: 400, color: HC.brown, lineHeight: 1.3, marginTop: 1 };
   const groupStyle = (key) => ({ padding: "14px 0", borderTop: groups.indexOf(key) > 0 ? divider : "none" });
+  const premiumRows = premium.map(name => (
+    <div key={name} style={{ display: "flex", alignItems: "center", gap: 12 }}>
+      {dishIcon(<VegDishIcon variant="royal" />)}
+      <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+        <div style={dishLabel}>Premium · Gold plans</div>
+        <div style={dishName}>{name}</div>
+      </div>
+    </div>
+  ));
+  const standardRows = standard.map((name, i) => (
+    <div key={`${name}-${i}`} style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+      {dishIcon(<VegDishIcon variant={i % 2 === 0 ? "kadai" : "katori"} />)}
+      <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+        <div style={{ ...dishLabel, fontSize: 12, letterSpacing: 0, textTransform: "none" }}>Standard sabji</div>
+        <div style={dishName}>{name}</div>
+      </div>
+    </div>
+  ));
 
   return (
-    <div className="slide-in" style={{ marginBottom: 20, background: "#FDEFDB", border: "1px solid #F6DCBC", borderRadius: 20, padding: "18px 18px 6px" }}>
+    <div className="slide-in" style={{ marginBottom: wide ? 26 : 20, background: "#FDEFDB", border: "1px solid #F6DCBC", borderRadius: 20, padding: wide ? "22px 26px 8px" : "18px 18px 6px" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10 }}>
-        <h2 style={{ fontFamily: serif, fontSize: 21, fontWeight: 600, color: HC.brown, margin: 0, lineHeight: 1.2 }}>Today's Kitchen</h2>
+        <h2 style={{ fontFamily: serif, fontSize: wide ? 26 : 21, fontWeight: 600, color: HC.brown, margin: 0, lineHeight: 1.2 }}>Today's Kitchen</h2>
         {groups.length > 0 && <span style={{ fontSize: 12, fontWeight: 600, color: HC.orangeDeep, whiteSpace: "nowrap" }}>Fresh today</span>}
       </div>
 
@@ -1675,36 +1936,25 @@ function TodaysDishes({ planConfig }) {
         <>
           <div style={{ fontSize: 13, color: HC.brownMid, marginTop: 6, marginBottom: 4 }}>Here's what Anita Aunty is cooking.</div>
 
-          {premium.length > 0 && (
-            <div style={groupStyle("premium")}>
-              {premium.map(name => (
-                <div key={name} style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  {dishIcon(<VegDishIcon variant="royal" />)}
-                  <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
-                    <div style={dishLabel}>Premium · Gold plans</div>
-                    <div style={dishName}>{name}</div>
-                  </div>
-                </div>
-              ))}
+          {wide && (premium.length > 0 || standard.length > 0) ? (
+            // Laptop: premium and standard sabjis share one row
+            <div style={{ padding: "14px 0", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "12px 18px" }}>
+              {premiumRows}
+              {standardRows}
             </div>
-          )}
-
-          {standard.length > 0 && (
-            <div style={{ ...groupStyle("standard"), display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "12px 14px" }}>
-              {standard.map((name, i) => (
-                <div key={`${name}-${i}`} style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  {dishIcon(<VegDishIcon variant={i % 2 === 0 ? "kadai" : "katori"} />)}
-                  <div style={{ minWidth: 0, overflowWrap: "anywhere" }}>
-                    <div style={{ ...dishLabel, fontSize: 12, letterSpacing: 0, textTransform: "none" }}>Standard sabji</div>
-                    <div style={dishName}>{name}</div>
-                  </div>
+          ) : (
+            <>
+              {premium.length > 0 && <div style={groupStyle("premium")}>{premiumRows}</div>}
+              {standard.length > 0 && (
+                <div style={{ ...groupStyle("standard"), display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "12px 14px" }}>
+                  {standardRows}
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
 
           {sides.length > 0 && (
-            <div style={{ ...groupStyle("sides"), display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: "12px 14px" }}>
+            <div style={{ ...groupStyle("sides"), display: "grid", gridTemplateColumns: `repeat(${wide ? 4 : 2}, minmax(0, 1fr))`, gap: "12px 14px" }}>
               {sides.map(x => (
                 <div key={x.key} style={{ minWidth: 0, overflowWrap: "anywhere" }}>
                   <div style={{ fontSize: 11.5, fontWeight: 800, color: HC.brownMid }}>{x.label}</div>
@@ -1722,20 +1972,28 @@ function TodaysDishes({ planConfig }) {
 // ─────────────────────────────────────────────
 // PLAN CHOICE MODAL (customer) — Homely Gold / Mini customization
 // ─────────────────────────────────────────────
-function PlanChoiceModal({ plan, planConfig, onAdd, onClose }) {
+// `preset` (Order Again): the choices from a past order — { bread, sweetOrRaita,
+// goldSize, standardBase, miniBase, dishText }. Sabji ids are per-day menu
+// slots, so past sabjis are only pre-ticked when the same dish (by name, from
+// dishText) is on today's menu; otherwise the customer picks today's.
+function PlanChoiceModal({ plan, planConfig, onAdd, onClose, preset = null, qty = 1 }) {
   const sabjis = planConfig.sabjis;
   const nonPremium = sabjis.filter(s => !s.premium).slice(0, 2);
   const isGold = plan === "gold";
   const isStandard = plan === "standard";
   const isMini = plan === "mini";
   const isGoldMini = plan === "goldMini";
-  const [bread, setBread] = useState(BREAD_CHOICES[0].id);
-  const [sabjiSel, setSabjiSel] = useState([]); // Gold: up to 2 sabji ids
-  const [sweetOrRaita, setSweetOrRaita] = useState("raita");
-  const [miniSabji, setMiniSabji] = useState(nonPremium[0]?.id || "");
-  const [standardBase, setStandardBase] = useState("rice"); // "rice" | "chapati"
-  const [miniBase, setMiniBase] = useState("chapati"); // "chapati" | "rice"
-  const [goldMiniSabji, setGoldMiniSabji] = useState(sabjis[0]?.id || ""); // Gold Mini: choice of any 1 of all 3 sabjis
+  const presetDishes = (list) => {
+    const text = (preset?.dishText || "").toLowerCase();
+    return text ? list.filter(s => s.name && text.includes(s.name.trim().toLowerCase())).map(s => s.id) : [];
+  };
+  const [bread, setBread] = useState(BREAD_CHOICES.some(b => b.id === preset?.bread) ? preset.bread : BREAD_CHOICES[0].id);
+  const [sabjiSel, setSabjiSel] = useState(() => isGold ? presetDishes(sabjis).slice(0, 2) : []); // Gold: up to 2 sabji ids
+  const [sweetOrRaita, setSweetOrRaita] = useState(preset?.sweetOrRaita === "sweet" ? "sweet" : "raita");
+  const [miniSabji, setMiniSabji] = useState(() => presetDishes(nonPremium)[0] || nonPremium[0]?.id || "");
+  const [standardBase, setStandardBase] = useState(preset?.standardBase === "chapati" ? "chapati" : "rice"); // "rice" | "chapati"
+  const [miniBase, setMiniBase] = useState(preset?.miniBase === "rice" ? "rice" : "chapati"); // "chapati" | "rice"
+  const [goldMiniSabji, setGoldMiniSabji] = useState(() => presetDishes(sabjis)[0] || sabjis[0]?.id || ""); // Gold Mini: choice of any 1 of all 3 sabjis
 
   // ── Homely Gold flow: two steps ──
   // Step 1 "build": pick bread + sabjis + raita/sweet (no size yet)
@@ -1744,7 +2002,10 @@ function PlanChoiceModal({ plan, planConfig, onAdd, onClose }) {
   const goldMediumOn = planConfig.enabled?.goldMedium !== false;
   const goldLargeOn = planConfig.enabled?.goldLarge !== false;
   const [goldStep, setGoldStep] = useState("build");
-  const [goldSize, setGoldSize] = useState(goldMediumOn ? "medium" : "large");
+  const [goldSize, setGoldSize] = useState(
+    preset?.goldSize === "large" && goldLargeOn ? "large"
+      : preset?.goldSize === "medium" && goldMediumOn ? "medium"
+      : goldMediumOn ? "medium" : "large");
   const goldLargeSurcharge = planConfig.prices.goldLargeSurcharge || 0;
   const goldPrice = planConfig.prices.gold + (goldSize === "large" ? goldLargeSurcharge : 0);
 
@@ -1795,15 +2056,17 @@ function PlanChoiceModal({ plan, planConfig, onAdd, onClose }) {
     }
   };
 
-  const title = isGold ? "✨ Homely Gold" : isStandard ? "Homely Standard" : isGoldMini ? "✨ Homely Gold Mini" : "Homely Mini";
-  const subtitle = isStandard
+  const title = (isGold ? "✨ Homely Gold" : isStandard ? "Homely Standard" : isGoldMini ? "✨ Homely Gold Mini" : "Homely Mini") + (qty > 1 ? ` ×${qty}` : "");
+  const subtitle = preset
+    ? (isStandard ? "Order again — today's Standard thali" : "Order again — choose from today's menu")
+    : isStandard
     ? "This is what's included — just confirm"
     : isGold
     ? (goldStep === "build" ? "Step 1 of 2 · Build your tiffin" : "Step 2 of 2 · Choose container size")
     : "Customize your thali";
 
   return (
-    <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal-sheet">
         <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
         <h2 style={{ fontSize: 18, fontWeight: 800, color: C.ink, marginBottom: 4 }}>{title}</h2>
@@ -2061,7 +2324,7 @@ function PlanChoiceModal({ plan, planConfig, onAdd, onClose }) {
             ? "Choose a sabji to continue"
             : isGoldMini && !goldMiniValid
             ? "Choose a sabji to continue"
-            : `Add to Cart · ₹${isGold ? goldPrice : isStandard ? planConfig.prices.standard : isGoldMini ? planConfig.prices.goldMini : planConfig.prices.mini}`}
+            : `Add to Cart · ₹${(isGold ? goldPrice : isStandard ? planConfig.prices.standard : isGoldMini ? planConfig.prices.goldMini : planConfig.prices.mini) * qty}`}
         </button>
         <button className="ht-btn btn-ghost btn-full btn-sm" style={{ marginTop: 8 }} onClick={onClose}>Cancel</button>
       </div>
@@ -2078,7 +2341,7 @@ function PlanChoiceModal({ plan, planConfig, onAdd, onClose }) {
 // ─────────────────────────────────────────────
 function CompleteYourMealModal({ extraItems, cart, setQty, cartTotal, onCheckout, onClose }) {
   return (
-    <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal-sheet" style={{ paddingBottom: 24 }}>
         <div style={{ textAlign: "center", padding: "8px 0 18px" }}>
           <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}><VegDishIcon variant="katori" size={44} /></div>
@@ -2117,7 +2380,7 @@ function CompleteYourMealModal({ extraItems, cart, setQty, cartTotal, onCheckout
 // ─────────────────────────────────────────────
 function InvalidPhoneModal({ onClose }) {
   return (
-    <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal-sheet" style={{ paddingBottom: 28 }}>
         <div style={{ textAlign: "center", padding: "8px 0 22px" }}>
           <div style={{ fontSize: 44, marginBottom: 12 }}>📭</div>
@@ -2136,7 +2399,7 @@ function InvalidPhoneModal({ onClose }) {
 // ─────────────────────────────────────────────
 // ORDER TRACKER (customer view)
 // ─────────────────────────────────────────────
-function OrderTracker({ status }) {
+function OrderTracker({ status, horizontal = false }) {
   if (status === "rejected") {
     return (
       <div style={{ padding: "20px 0", textAlign: "center" }}>
@@ -2157,6 +2420,35 @@ function OrderTracker({ status }) {
     { key: "delivered", label: "Delivered!", icon: "✅" },
   ];
   const idx = steps.findIndex(s => s.key === status);
+
+  // Laptop: the five steps run left to right, joined by a line
+  if (horizontal) {
+    return (
+      <div style={{ display: "grid", gridTemplateColumns: `repeat(${steps.length}, minmax(0, 1fr))`, padding: "10px 0 0" }}>
+        {steps.map((step, i) => {
+          const done = i < idx; const active = i === idx; const upcoming = i > idx;
+          return (
+            <div key={step.key} style={{ position: "relative", display: "flex", flexDirection: "column", alignItems: "center", gap: 10, padding: "0 6px", textAlign: "center" }}>
+              {i < steps.length - 1 && (
+                <div style={{ position: "absolute", top: 21, left: "calc(50% + 28px)", width: "calc(100% - 56px)", height: 3, borderRadius: 2, background: done ? C.green : C.border }} />
+              )}
+              <div className="track-circle" style={{ width: 44, height: 44, fontSize: 19, background: done ? C.green : active ? C.saffron : C.border, color: (done || active) ? C.white : C.inkLight }}>
+                {done ? "✓" : step.icon}
+              </div>
+              <div>
+                <div style={{ fontSize: 14.5, fontWeight: 600, color: upcoming ? C.inkLight : C.ink }}>{step.label}</div>
+                {active && (
+                  <div style={{ fontSize: 12, color: C.saffron, display: "flex", alignItems: "center", justifyContent: "center", gap: 5, marginTop: 2 }}>
+                    <span className="pulse-dot" style={{ background: C.saffron }} /> In progress
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
 
   return (
     <div style={{ padding: "16px 0" }}>
@@ -2356,7 +2648,7 @@ function PollModal({ poll, order, onSubmit, onClose }) {
   };
 
   return (
-    <div className="modal-backdrop" onClick={submitted ? onClose : undefined}>
+    <div className="modal-backdrop ht-center" onClick={submitted ? onClose : undefined}>
       <div className="modal-sheet" onClick={e => e.stopPropagation()}>
         <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
 
@@ -2466,6 +2758,26 @@ const CartIcon = ({ s = 22, c = "#fff" }) => (
   <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={c} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <circle cx="9" cy="21" r="1.4" /><circle cx="18" cy="21" r="1.4" />
     <path d="M1 1h3l2.2 12.4a2 2 0 0 0 2 1.6h8.6a2 2 0 0 0 2-1.6L21 6H5.5" />
+  </svg>
+);
+const ForkKnifeIcon = ({ s = 18, c = "#fff" }) => (
+  <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={c} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M7 3v8M4 3v5a3 3 0 0 0 6 0V3M7 11v10" /><path d="M17 21V3c-2.2 1.2-3.5 3.6-3.5 7v3H17" />
+  </svg>
+);
+const ChatIcon = ({ s = 18, c = HC.brown }) => (
+  <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={c} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M12 3.5c-4.7 0-8.5 3.4-8.5 7.7 0 1.9.8 3.7 2.1 5L5 20.5l4.3-1.6c.9.3 1.8.4 2.7.4 4.7 0 8.5-3.4 8.5-7.7S16.7 3.5 12 3.5z" />
+  </svg>
+);
+const ArrowRightIcon = ({ s = 16, c = "#fff" }) => (
+  <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={c} strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M5 12h14M13 6l6 6-6 6" />
+  </svg>
+);
+const UserIcon = ({ s = 20, c = HC.brown }) => (
+  <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke={c} strokeWidth="2" strokeLinecap="round">
+    <circle cx="12" cy="8" r="4" /><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" />
   </svg>
 );
 const SearchIcon = ({ s = 22, c = HC.orange }) => (
@@ -2675,31 +2987,35 @@ function fmtCountdown(ms) {
   return h ? `${h}:${pad(m)}:${pad(sec)}` : `${pad(m)}:${pad(sec)}`;
 }
 
-function PausedBanner({ pause }) {
+// wide (laptop home page): roti | message | countdown in one row at the 980px section width.
+function PausedBanner({ pause, wide = false }) {
   const left = useCountdown(pause.until);
   const s = Math.ceil(left / 1000);
   const parts = [[Math.floor(s / 60) % 60, "min"], [s % 60, "sec"]];
   if (s >= 3600) parts.unshift([Math.floor(s / 3600), "hr"]);
   const digit = { fontSize: 46, fontWeight: 800, color: "#C2660A", fontVariantNumeric: "tabular-nums", lineHeight: 1 };
   return (
-    <div style={{ maxWidth: 420, margin: "18px auto 0", padding: "0 14px" }}>
+    <div style={{ maxWidth: wide ? 980 : 420, margin: "18px auto 0", padding: "0 14px" }}>
       <style>{`
         @keyframes htPausePulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
         @media (prefers-reduced-motion: reduce) { .ht-pause-dot { animation: none !important; } }
       `}</style>
       <div style={{
         background: "#FFF9EC", border: "2px solid #F5BE4F", borderRadius: 22,
-        padding: "18px 18px 20px", textAlign: "center",
+        padding: wide ? "20px 28px" : "18px 18px 20px", textAlign: wide ? "left" : "center",
+        ...(wide ? { display: "grid", gridTemplateColumns: "170px 1fr auto", gap: 28, alignItems: "center" } : {}),
       }}>
-        <img src="/pause-roti.webp" alt="" style={{ width: 190, maxWidth: "70%", height: "auto", display: "block", margin: "0 auto" }} />
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, marginTop: 10, background: "#FDE9B8", borderRadius: 999, padding: "6px 14px" }}>
+        <img src="/pause-roti.webp" alt="" style={{ width: wide ? "100%" : 190, maxWidth: wide ? "100%" : "70%", height: "auto", display: "block", margin: "0 auto" }} />
+        <div>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, marginTop: wide ? 0 : 10, background: "#FDE9B8", borderRadius: 999, padding: "6px 14px" }}>
           <span className="ht-pause-dot" style={{ width: 10, height: 10, borderRadius: "50%", background: "#E08A00", animation: "htPausePulse 1.6s ease-in-out infinite" }} />
           <span style={{ fontSize: 12, fontWeight: 800, color: "#3E2A14", letterSpacing: 1 }}>ORDERS PAUSED</span>
         </div>
-        <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: 26, fontWeight: 800, color: "#6B3410", margin: "10px 0 6px", lineHeight: 1.15 }}>Kitchen’s on a short break</h2>
-        <div style={{ fontSize: 14, color: "#4A3A2A", fontWeight: 600, lineHeight: 1.45, whiteSpace: "pre-line" }}>{pause.message || DEFAULT_PAUSE_MESSAGE}</div>
+        <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: wide ? 30 : 26, fontWeight: 800, color: "#6B3410", margin: "10px 0 6px", lineHeight: 1.15 }}>Kitchen’s on a short break</h2>
+        <div style={{ fontSize: wide ? 15 : 14, color: "#4A3A2A", fontWeight: 600, lineHeight: 1.45, whiteSpace: "pre-line" }}>{pause.message || DEFAULT_PAUSE_MESSAGE}</div>
+        </div>
         <div style={{
-          margin: "14px auto 0", maxWidth: 260, background: "linear-gradient(180deg, #FDEFC8, #FBE6B0)",
+          margin: wide ? 0 : "14px auto 0", maxWidth: 260, minWidth: wide ? 220 : undefined, textAlign: "center", background: "linear-gradient(180deg, #FDEFC8, #FBE6B0)",
           border: "2px solid #F8DA95", borderRadius: 18, padding: "10px 12px 8px",
         }}>
           <div style={{ fontSize: 11, fontWeight: 800, color: "#5A4630", letterSpacing: 1.5 }}>WE’LL BE BACK IN</div>
@@ -2804,6 +3120,11 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   // A running timed pause blocks ordering exactly like a closed kitchen.
   const kitchenOpen = kitchenSwitchOn && !kitchenPause;
   const [step, setStep] = useState("home");
+  // My Homely customer account (phone login). Guests never need it — the
+  // menu and checkout work exactly as before without signing in.
+  const account = useCustomerAccount(supabase);
+  // Keeps the login screen up after the OTP signs the customer in, so they can set a password.
+  const [homelyLoginHold, setHomelyLoginHold] = useState(false);
   const [showContact, setShowContact] = useState(false);
   const [isDesktop, setIsDesktop] = useState(typeof window !== "undefined" && window.innerWidth >= 768);
   useEffect(() => {
@@ -2946,6 +3267,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const [photoPreview, setPhotoPreview] = useState(null); // { src, label } | null — full-screen image viewer
   const [specialInstructions, setSpecialInstructions] = useState("");
   const [showModal, setShowModal] = useState(false);
+  const [checkoutLogin, setCheckoutLogin] = useState(false); // My Homely sign-in opened from checkout
   const [showInvalidPhone, setShowInvalidPhone] = useState(false);
   const [activeOrder, setActiveOrder] = useState(null);
   // Ticking clock so "stuck pending order" banners update live without a refresh
@@ -2986,6 +3308,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       if (p) setRememberedPhone(p);
     } catch { /* private mode / storage disabled — silently ignore */ }
   }, []);
+  // A signed-in customer's verified phone wins over whatever this device
+  // last ordered with (tracking, rating prompt and notifications follow it).
+  useEffect(() => {
+    if (!account.phone) return;
+    setRememberedPhone(account.phone);
+    try { window.localStorage.setItem("htLastCustomerPhone", account.phone); } catch { /* storage blocked */ }
+  }, [account.phone]);
 
   // ── Customer's own orders, fetched by phone via RPC ──
   // The `orders` table has no anon SELECT policy (RLS only allows the owner
@@ -3109,13 +3438,84 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   }, [cart]);
 
   // Called by the choice dialog when the customer confirms a Gold/Mini configuration.
-  const addPlanToCart = (id, name, price) => {
+  const addPlanToCart = (id, name, price, qty = 1) => {
     setPlanCartMeta(prev => ({ ...prev, [id]: { name, price } }));
-    setCart(prev => ({ ...prev, [id]: (prev[id] || 0) + 1 }));
+    setCart(prev => ({ ...prev, [id]: (prev[id] || 0) + qty }));
     setPlanChoiceModal(null);
     // Just close the dialog so the customer can add more variants; the extras
     // nudge now appears when they tap "Proceed to Order" instead.
   };
+
+  // ── Order Again ──
+  // Rebuilds a past order in the cart at TODAY's menu and prices. Each meal
+  // opens the usual choice dialog with the past choices preselected (sabjis
+  // change daily, so the customer confirms today's); extras / à-la-carte
+  // items are re-added only if they're on today's menu. Anything unavailable
+  // is listed before checkout. Nothing is ordered until they confirm checkout.
+  const [reorder, setReorder] = useState(null); // { meals: [...], simple: [...], unavailable: [...] }
+  const [reorderNotice, setReorderNotice] = useState(null); // { unavailable: [...], empty: bool }
+  const startReorder = (pastOrder) => {
+    if (!kitchenOpen || !menuAvailable) {
+      window.alert("The kitchen isn't taking orders right now — please try again when today's menu is up.");
+      return;
+    }
+    const meals = [], simple = [], unavailable = [];
+    for (const item of pastOrder.items || []) {
+      const id = String(item.id || "");
+      const qty = Math.max(1, Math.min(50, Number(item.qty) || 1));
+      const parts = id.split(":");
+      const label = String(item.name || "").split(" — ")[0] || "An item";
+      const planKey = parts[0] === "gold" ? "gold" : parts[0] === "goldmini" ? "goldMini"
+        : parts[0] === "plan-standard" ? "standard" : parts[0] === "mini" ? "mini" : null;
+      if (planKey) {
+        const en = planConfig?.enabled || {};
+        const on = planKey === "gold" ? (en.goldMedium !== false || en.goldLarge !== false) : en[planKey] !== false;
+        if (!plansAvailable || !on) { unavailable.push(label); continue; }
+        const preset = { dishText: String(item.name || "").split(" — ").slice(1).join(" ") };
+        if (planKey === "gold") { preset.goldSize = parts[1]; preset.bread = parts[2]; preset.sweetOrRaita = parts[4]; }
+        if (planKey === "goldMini") preset.sweetOrRaita = parts[2];
+        if (planKey === "mini") preset.miniBase = parts[2] === "rice" ? "rice" : "chapati";
+        if (planKey === "standard") preset.standardBase = parts[1] === "chapati" ? "chapati" : "rice";
+        meals.push({ plan: planKey, preset, qty });
+      } else if (extraItems.some(x => x.id === id) || menuItems.some(x => x.id === id)) {
+        simple.push({ id, qty });
+      } else {
+        unavailable.push(label);
+      }
+    }
+    setCart({});
+    setPlanCartMeta({});
+    setSpecialInstructions("");
+    setShowModal(false);
+    setShowExtrasPrompt(false);
+    setStep("order");
+    setReorder({ meals, simple, unavailable });
+  };
+  // Walks the reorder queue: one choice dialog per meal, then the simple items,
+  // then the unavailable notice (if any), then checkout.
+  useEffect(() => {
+    if (!reorder || step !== "order" || planChoiceModal) return;
+    if (reorder.meals.length) {
+      setPlanChoiceModal(reorder.meals[0].plan);
+      return;
+    }
+    if (reorder.simple.length) {
+      setCart(prev => {
+        const next = { ...prev };
+        reorder.simple.forEach(s => { next[s.id] = (next[s.id] || 0) + s.qty; });
+        return next;
+      });
+    }
+    const added = reorder.simple.length > 0 || Object.keys(cart).length > 0;
+    if (reorder.unavailable.length || !added) {
+      setReorderNotice({ unavailable: reorder.unavailable, empty: !added });
+    } else {
+      setShowModal(true);
+    }
+    setReorder(null);
+  }, [reorder, step, planChoiceModal]); // eslint-disable-line react-hooks/exhaustive-deps
+  const reorderMeal = reorder && reorder.meals.length ? reorder.meals[0] : null;
+  const finishReorderMeal = () => setReorder(r => r ? { ...r, meals: r.meals.slice(1) } : r);
 
   const handleConfirmOrder = async (order) => {
     setShowModal(false);
@@ -3135,7 +3535,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     // per session): two orders count twice, a retry of the same one doesn't.
     // Which meals were ordered is read from the saved order on the server.
     trackEvent("order_placed", { orderId: order.id, props: { order_id: order.id, total: order.total } }, `order:${order.id}`);
-    setActiveOrder(order);
+    if (account.signedIn) setTimeout(() => account.refresh(), 1500); // points / vouchers used
+    setActiveOrder((res && res.order) || order);
     setStep("track");
     setCart({});
     setPlanCartMeta({});
@@ -3236,6 +3637,48 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   useEffect(() => { if (showModal) trackEvent("checkout_open"); }, [showModal]);
   useEffect(() => { if (showContact) trackEvent("contact_open"); }, [showContact]);
 
+  // ── MY HOMELY (customer account) ──
+  if (step === "homely") {
+    if (!account.ready) return null;
+    if (!account.signedIn || homelyLoginHold) {
+      return <MyHomelyLogin supabase={supabase} wide={isDesktop} onHold={setHomelyLoginHold}
+        onSignedIn={() => { setHomelyLoginHold(false); account.refresh(); }}
+        onClose={() => { setHomelyLoginHold(false); setStep("home"); }} />;
+    }
+    const disableNotifications = async () => {
+      setNotifBusy(true);
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) await sub.unsubscribe();
+        setNotifStatus("default");
+      } catch (err) { setNotifError(err.message || "Couldn't turn off notifications"); }
+      setNotifBusy(false);
+    };
+    return (
+      <MyHomely
+        supabase={supabase}
+        account={account}
+        towers={TOWERS}
+        canOrder={!!(kitchenOpen && menuAvailable)}
+        kitchenState={kitchenPause ? "paused" : !kitchenSwitchOn ? "closed" : !menuAvailable ? "nomenu" : "open"}
+        onClose={() => setStep("home")}
+        wide={isDesktop}
+        onOrderAgain={startReorder}
+        onOpenPrefs={async () => {
+          const { data, error } = await supabase.rpc("my_pref_form_link");
+          if (!error && data?.ok && data.token) window.location.hash = `#/prefs/${data.token}`;
+          else window.alert(data?.error === "order_first" ? "Food preferences open up after your first order." : "Couldn't open your preferences right now.");
+        }}
+        notif={{
+          status: notifStatus, busy: notifBusy, error: notifError,
+          onEnable: () => handleEnableNotifications(account.phone),
+          onDisable: disableNotifications,
+        }}
+      />
+    );
+  }
+
   // ── TRACK VIEW ──
   if (step === "track" && activeOrder) {
     const live = myOrders.find(o => o.id === activeOrder.id) || activeOrder;
@@ -3249,19 +3692,30 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           <PreferenceAutoPrompt supabase={supabase} C={C} orderId={live.id}
             onClose={() => { setPrefPromptOrderId(null); setPrefTick(t => t + 1); }} />
         )}
-        <div style={{ maxWidth: 480, margin: "0 auto" }}>
-          <div style={{ textAlign: "center", marginBottom: 24 }}>
-            <img src="/logo.png" alt="Homely Tiffins" style={{ width: 44, height: 44, borderRadius: "50%", border: `2px solid ${C.ink}`, objectFit: "cover", display: "block", margin: "0 auto 6px" }} />
-            <h1 style={{ fontSize: 22, fontWeight: 800, color: C.ink }}>Homely Tiffins</h1>
-            <p style={{ color: C.inkMid, fontSize: 13 }}>Order #{live.id.slice(-6).toUpperCase()}</p>
+        {/* Laptop (isDesktop): header row with Back to Home, steps across the page,
+            then the order on the left and delivery / preferences / Share & earn on the right */}
+        <div style={{ maxWidth: isDesktop ? 980 : 480, margin: "0 auto" }}>
+          <div style={isDesktop
+            ? { display: "flex", alignItems: "center", gap: 14, marginBottom: 22, paddingTop: 4 }
+            : { textAlign: "center", marginBottom: 24 }}>
+            <img src="/logo.png" alt="Homely Tiffins" style={{ width: isDesktop ? 56 : 44, height: isDesktop ? 56 : 44, borderRadius: "50%", border: `2px solid ${C.ink}`, objectFit: "cover", display: "block", margin: isDesktop ? 0 : "0 auto 6px" }} />
+            <div>
+              <h1 style={{ fontSize: isDesktop ? 26 : 22, fontWeight: 800, color: C.ink }}>Homely Tiffins</h1>
+              <p style={{ color: C.inkMid, fontSize: isDesktop ? 14 : 13 }}>Order #{live.id.slice(-6).toUpperCase()}</p>
+            </div>
+            {isDesktop && (
+              <button className="ht-btn btn-secondary" style={{ marginLeft: "auto" }} onClick={() => { setStep("home"); setActiveOrder(null); }}>
+                ← Back to Home
+              </button>
+            )}
           </div>
 
-          <div className="ht-card slide-in" style={{ padding: 24, marginBottom: 16, borderColor: isRejected ? C.red : C.border }}>
+          <div className="ht-card slide-in" style={{ padding: isDesktop ? "24px 28px 28px" : 24, marginBottom: isDesktop ? 18 : 16, borderColor: isRejected ? C.red : C.border }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-              <h2 style={{ fontSize: 16, fontWeight: 700, color: C.ink }}>Live Order Status</h2>
+              <h2 style={{ fontSize: isDesktop ? 19 : 16, fontWeight: 700, color: C.ink }}>Live Order Status</h2>
               <span className={`ht-badge badge-${live.status}`}>{live.status}</span>
             </div>
-            <OrderTracker status={live.status} />
+            <OrderTracker status={live.status} horizontal={isDesktop} />
           </div>
 
           {stuckPending && (
@@ -3279,11 +3733,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             </div>
           )}
 
+          <div style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, 1fr)", gap: 18, alignItems: "start" } : undefined}>
+          <div>
           {!isRejected && (
-            <div className="ht-card slide-in" style={{ padding: 20, marginBottom: 16 }}>
-              <h3 style={{ fontSize: 14, fontWeight: 700, color: C.ink, marginBottom: 12 }}>Your Order</h3>
+            <div className="ht-card slide-in" style={{ padding: isDesktop ? 24 : 20, marginBottom: isDesktop ? 18 : 16 }}>
+              <h3 style={{ fontSize: isDesktop ? 17 : 14, fontWeight: 700, color: C.ink, marginBottom: 12 }}>Your Order</h3>
               {live.items.map(item => (
-                <div key={item.id} style={{ display: "flex", justifyContent: "space-between", padding: "6px 0", borderBottom: `1px solid ${C.border}`, fontSize: 14 }}>
+                <div key={item.id} style={{ display: "flex", justifyContent: "space-between", padding: isDesktop ? "9px 0" : "6px 0", borderBottom: `1px solid ${C.border}`, fontSize: isDesktop ? 15 : 14 }}>
                   <span style={{ color: C.inkMid }}>{item.name} × {item.qty}</span>
                   <span style={{ fontWeight: 600, color: C.ink }}>₹{item.price * item.qty}</span>
                 </div>
@@ -3295,21 +3751,28 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                     <span>₹{live.originalTotal || (live.total + live.discount)}</span>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#2E7D32", fontWeight: 600 }}>
-                    <span>{live.promoLabel ? `Promo (${live.promoCode})` : live.referralCode ? `Referral (${live.referralCode})` : "Discount"}</span>
+                    <span>{[
+                      live.promoCode && `Promo (${live.promoCode})`,
+                      live.referralCode && `Referral (${live.referralCode})`,
+                      live.voucherId && "Free meal",
+                      (live.pointsRedeemed || live.redeemPoints) > 0 && `Homely Points (${live.pointsRedeemed || live.redeemPoints})`,
+                    ].filter(Boolean).join(" + ") || "Discount"}</span>
                     <span>−₹{live.discount}</span>
                   </div>
                 </>
               )}
-              <div style={{ display: "flex", justifyContent: "space-between", paddingTop: 10, fontWeight: 700, fontSize: 15 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", paddingTop: isDesktop ? 14 : 10, fontWeight: 700, fontSize: isDesktop ? 17 : 15 }}>
                 <span>Total</span>
                 <span style={{ color: C.saffron }}>₹{live.total}</span>
               </div>
             </div>
           )}
+          </div>
+          <div>
 
           {!isRejected && (
-            <div className="ht-card slide-in" style={{ padding: 20, marginBottom: 16 }}>
-              <p style={{ fontSize: 13, color: C.inkMid }}>
+            <div className="ht-card slide-in" style={{ padding: 20, marginBottom: isDesktop ? 18 : 16 }}>
+              <p style={{ fontSize: isDesktop ? 14.5 : 13, color: C.inkMid }}>
                 Delivering to <strong style={{ color: C.ink }}>{live.tower}, Flat {live.flat}</strong>
               </p>
             </div>
@@ -3322,7 +3785,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           {!isRejected && referralConfig && referralConfig.enabled !== false && getReferralCode(live.phone) && (
             <div className="ht-card slide-in" style={{ padding: 18, marginBottom: 20, background: C.saffronLight, borderColor: C.saffron }}>
               <div style={{ fontSize: 13, fontWeight: 700, color: C.ink, marginBottom: 4 }}>🎁 Share &amp; earn</div>
-              <p style={{ fontSize: 12, color: C.inkMid, lineHeight: 1.5, marginBottom: 10 }}>
+              <p style={{ fontSize: isDesktop ? 13 : 12, color: C.inkMid, lineHeight: 1.5, marginBottom: 10 }}>
                 Share your code with friends. They save ₹{referralConfig.referredDiscount || 0} on their first order,
                 and you get ₹{referralConfig.referrerReward || 0} credit on your next.
               </p>
@@ -3348,10 +3811,12 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
               </div>
             </div>
           )}
+          </div>
+          </div>
 
-          <button className="ht-btn btn-secondary btn-full" onClick={() => { setStep("home"); setActiveOrder(null); }}>
+          {!isDesktop && <button className="ht-btn btn-secondary btn-full" onClick={() => { setStep("home"); setActiveOrder(null); }}>
             ← Back to Home
-          </button>
+          </button>}
         </div>
 
         {/* "How did you hear about Homely?" — the database only opens it after a customer's first successful order */}
@@ -3379,48 +3844,79 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
   // ── ORDER / MENU VIEW ──
   if (step === "order") {
+    // Laptop (isDesktop): menu on the left, a "Your order" panel on the right that stays in
+    // view (replaces the bottom cart bar and holds Special Instructions); meal plans become
+    // photo cards, two per row. Phones keep the single column and the bottom bar.
+    const planBox = (last) => isDesktop
+      ? { display: "flex", flexDirection: "column", background: C.white, border: `1px solid ${C.border}`, borderRadius: 16, overflow: "hidden", boxShadow: C.shadow }
+      : { padding: "16px 20px", ...(last ? {} : { borderBottom: `1px solid ${C.border}` }) };
+    const planRow = isDesktop
+      ? { display: "flex", flexDirection: "column", flex: 1 }
+      : { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 };
+    const planImg = isDesktop
+      ? { width: "100%", aspectRatio: "16 / 10", objectFit: "cover", display: "block", cursor: "zoom-in" }
+      : { width: 72, height: 72, objectFit: "cover", borderRadius: 10, flexShrink: 0, cursor: "zoom-in" };
+    const planInfo = isDesktop
+      ? { padding: "14px 16px 0", minWidth: 0, overflowWrap: "anywhere" }
+      : { flex: 1, minWidth: 0, overflowWrap: "anywhere" };
+    const planBuy = isDesktop
+      ? { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px 16px", marginTop: "auto" }
+      : { textAlign: "right", flexShrink: 0 };
+    const planPrice = { fontSize: isDesktop ? 19 : 15, fontWeight: 800, color: C.saffron, marginBottom: isDesktop ? 0 : 6 };
+    const planTitle = { fontSize: isDesktop ? 17 : 15, fontWeight: 800, color: C.ink };
+    const planDesc = { fontSize: isDesktop ? 13 : 12, color: C.inkMid, marginTop: 4, lineHeight: 1.5 };
+    const proceed = () => (extraItems.length > 0 ? setShowExtrasPrompt(true) : setShowModal(true));
+    const qtyBtn = { width: 28, height: 28, padding: 0, borderRadius: "50%", fontSize: 16 };
+
     return (
-      <div style={{ minHeight: "100vh", background: C.cream, padding: "24px 16px" }}>
-        <div style={{ maxWidth: 520, margin: "0 auto" }}>
+      <div style={{ minHeight: "100vh", background: C.cream, padding: isDesktop ? "28px 16px" : "24px 16px" }}>
+        <div style={{ maxWidth: isDesktop ? 1060 : 520, margin: "0 auto" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 24 }}>
             <button className="ht-btn btn-ghost btn-sm" onClick={() => setStep("home")}>← Back</button>
-            <h1 style={{ fontSize: 20, fontWeight: 800, color: C.ink }}>Today's Menu</h1>
-            <span style={{ marginLeft: "auto", fontSize: 12, color: C.inkLight }}>{fmtDate(todayStr())}</span>
+            <h1 style={isDesktop
+              ? { fontFamily: "'Playfair Display', Georgia, serif", fontSize: 32, fontWeight: 800, color: HC.brown }
+              : { fontSize: 20, fontWeight: 800, color: C.ink }}>Today's Menu</h1>
+            <span style={{ marginLeft: "auto", fontSize: isDesktop ? 14 : 12, color: C.inkLight }}>{fmtDate(todayStr())}</span>
           </div>
 
+          <div style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1fr) 330px", gap: 28, alignItems: "start" } : undefined}>
+          <div style={{ minWidth: 0 }}>
+
           {/* ── TODAY'S DISHES: published sabjis + sides, before choosing a plan ── */}
-          <TodaysDishes planConfig={planConfig} />
+          <TodaysDishes planConfig={planConfig} wide={isDesktop} />
 
           {/* ── MEAL PLANS: Homely Gold / Standard / Mini ── */}
           {plansAvailable && (planConfig.enabled?.goldMedium || planConfig.enabled?.goldLarge || planConfig.enabled?.standard || planConfig.enabled?.mini || planConfig.enabled?.goldMini) && (
-            <div style={{ marginBottom: 16 }}>
-              <h2 style={{ fontSize: 14, fontWeight: 800, color: C.ink, marginBottom: 10 }}>🍽️ Meal Plans</h2>
-              <div className="ht-card slide-in" style={{ padding: 0, marginBottom: 10, overflow: "hidden" }}>
+            <div style={{ marginBottom: isDesktop ? 26 : 16 }}>
+              <h2 style={{ fontSize: isDesktop ? 18 : 14, fontWeight: 800, color: C.ink, marginBottom: isDesktop ? 14 : 10 }}>🍽️ Meal Plans</h2>
+              <div className={isDesktop ? "slide-in" : "ht-card slide-in"} style={isDesktop
+                ? { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 18 }
+                : { padding: 0, marginBottom: 10, overflow: "hidden" }}>
                 {(planConfig.enabled?.goldMedium || planConfig.enabled?.goldLarge) && (
-                  <div style={{ padding: "16px 20px", borderBottom: `1px solid ${C.border}` }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                  <div style={planBox(false)}>
+                    <div style={planRow}>
                       {planConfig.photos?.gold && (
                         <img
                           src={planConfig.photoThumbs?.gold || planConfig.photos.gold} loading="lazy" decoding="async"
                           alt="Homely Gold"
                           onClick={() => setPhotoPreview({ src: planConfig.photos.gold, label: "Homely Gold" })}
-                          style={{ width: 72, height: 72, objectFit: "cover", borderRadius: 10, flexShrink: 0, cursor: "zoom-in" }}
+                          style={planImg}
                         />
                       )}
-                      <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.ink, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <div style={planInfo}>
+                        <div style={{ ...planTitle, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                           ✨ Homely Gold
                           <span style={{ fontSize: 10.5, fontWeight: 700, padding: "2px 8px", borderRadius: 999, background: "#FEF3C7", color: "#92400E", border: "1px solid #FCD34D", whiteSpace: "nowrap" }}>⭐ Highest Rated</span>
                         </div>
-                        <div style={{ fontSize: 12, color: C.inkMid, marginTop: 4, lineHeight: 1.5 }}>
+                        <div style={planDesc}>
                           Choice of 2 sabjis (inc premium) + Choice of breads + Special Rice + Choice of sides + Salad for the day
                         </div>
                         <div style={{ fontSize: 11, color: C.inkLight, marginTop: 4, fontWeight: 600 }}>
                           {planConfig.enabled?.goldMedium && planConfig.enabled?.goldLarge ? "Available in Medium & Large" : planConfig.enabled?.goldLarge ? "Large only today" : "Medium only today"}
                         </div>
                       </div>
-                      <div style={{ textAlign: "right", flexShrink: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.saffron, marginBottom: 6 }}>
+                      <div style={planBuy}>
+                        <div style={planPrice}>
                           {planConfig.enabled?.goldMedium
                             ? `₹${planConfig.prices.gold}`
                             : `₹${planConfig.prices.gold + (planConfig.prices.goldLargeSurcharge || 0)}`}
@@ -3431,78 +3927,78 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                   </div>
                 )}
                 {planConfig.enabled?.goldMini && (
-                  <div style={{ padding: "16px 20px", borderBottom: `1px solid ${C.border}` }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                  <div style={planBox(false)}>
+                    <div style={planRow}>
                       {planConfig.photos?.goldMini && (
                         <img
                           src={planConfig.photoThumbs?.goldMini || planConfig.photos.goldMini} loading="lazy" decoding="async"
                           alt="Homely Gold Mini"
                           onClick={() => setPhotoPreview({ src: planConfig.photos.goldMini, label: "Homely Gold Mini" })}
-                          style={{ width: 72, height: 72, objectFit: "cover", borderRadius: 10, flexShrink: 0, cursor: "zoom-in" }}
+                          style={planImg}
                         />
                       )}
-                      <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.ink, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <div style={planInfo}>
+                        <div style={{ ...planTitle, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                           ✨ Homely Gold Mini
                           <span style={{ fontSize: 10.5, fontWeight: 700, padding: "2px 8px", borderRadius: 999, background: "#DCFCE7", color: "#166534", border: "1px solid #86EFAC", whiteSpace: "nowrap" }}>🏆 Top Choice</span>
                         </div>
-                        <div style={{ fontSize: 12, color: C.inkMid, marginTop: 4, lineHeight: 1.5 }}>
+                        <div style={planDesc}>
                           Choice of 1 sabji (incl. Premium) + 4 ghee chapatis + salad for the day + choice of raita or sweet
                         </div>
                       </div>
-                      <div style={{ textAlign: "right", flexShrink: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.saffron, marginBottom: 6 }}>₹{planConfig.prices.goldMini}</div>
+                      <div style={planBuy}>
+                        <div style={planPrice}>₹{planConfig.prices.goldMini}</div>
                         <button className="ht-btn btn-primary btn-sm" onClick={() => setPlanChoiceModal("goldMini")}>+ Add</button>
                       </div>
                     </div>
                   </div>
                 )}
                 {planConfig.enabled?.standard && (
-                  <div style={{ padding: "16px 20px", borderBottom: `1px solid ${C.border}` }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                  <div style={planBox(false)}>
+                    <div style={planRow}>
                       {planConfig.photos?.standard && (
                         <img
                           src={planConfig.photoThumbs?.standard || planConfig.photos.standard} loading="lazy" decoding="async"
                           alt="Homely Standard"
                           onClick={() => setPhotoPreview({ src: planConfig.photos.standard, label: "Homely Standard" })}
-                          style={{ width: 72, height: 72, objectFit: "cover", borderRadius: 10, flexShrink: 0, cursor: "zoom-in" }}
+                          style={planImg}
                         />
                       )}
-                      <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.ink, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                      <div style={planInfo}>
+                        <div style={{ ...planTitle, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
                           Homely Standard
                           <span style={{ fontSize: 10.5, fontWeight: 700, padding: "2px 8px", borderRadius: 999, background: "#FFEDD5", color: "#9A3412", border: "1px solid #FDBA74", whiteSpace: "nowrap" }}>🔥 Mostly Ordered</span>
                         </div>
-                        <div style={{ fontSize: 12, color: C.inkMid, marginTop: 4, lineHeight: 1.5 }}>
+                        <div style={planDesc}>
                           2 standard sabjis (fixed) + 4 chapatis + steamed rice + standard salad
                         </div>
                       </div>
-                      <div style={{ textAlign: "right", flexShrink: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.saffron, marginBottom: 6 }}>₹{planConfig.prices.standard}</div>
+                      <div style={planBuy}>
+                        <div style={planPrice}>₹{planConfig.prices.standard}</div>
                         <button className="ht-btn btn-primary btn-sm" onClick={() => setPlanChoiceModal("standard")}>+ Add</button>
                       </div>
                     </div>
                   </div>
                 )}
                 {planConfig.enabled?.mini && (
-                  <div style={{ padding: "16px 20px" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                  <div style={planBox(true)}>
+                    <div style={planRow}>
                       {planConfig.photos?.mini && (
                         <img
                           src={planConfig.photoThumbs?.mini || planConfig.photos.mini} loading="lazy" decoding="async"
                           alt="Homely Mini"
                           onClick={() => setPhotoPreview({ src: planConfig.photos.mini, label: "Homely Mini" })}
-                          style={{ width: 72, height: 72, objectFit: "cover", borderRadius: 10, flexShrink: 0, cursor: "zoom-in" }}
+                          style={planImg}
                         />
                       )}
-                      <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.ink }}>Homely Mini</div>
-                        <div style={{ fontSize: 12, color: C.inkMid, marginTop: 4, lineHeight: 1.5 }}>
+                      <div style={planInfo}>
+                        <div style={planTitle}>Homely Mini</div>
+                        <div style={planDesc}>
                           Choice of 1 sabji + 4 chapatis + standard salad
                         </div>
                       </div>
-                      <div style={{ textAlign: "right", flexShrink: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 800, color: C.saffron, marginBottom: 6 }}>₹{planConfig.prices.mini}</div>
+                      <div style={planBuy}>
+                        <div style={planPrice}>₹{planConfig.prices.mini}</div>
                         <button className="ht-btn btn-primary btn-sm" onClick={() => setPlanChoiceModal("mini")}>+ Add</button>
                       </div>
                     </div>
@@ -3511,7 +4007,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
               </div>
 
               {/* Configured Gold / Standard / Mini selections already in the cart */}
-              {Object.entries(planCartMeta).length > 0 && (
+              {!isDesktop && Object.entries(planCartMeta).length > 0 && (
                 <div className="ht-card slide-in" style={{ padding: 20 }}>
                   <h3 style={{ fontSize: 12, fontWeight: 700, color: C.ink, marginBottom: 10 }}>Your Selections</h3>
                   {Object.entries(planCartMeta).filter(([id]) => cart[id]).map(([id, m]) => (
@@ -3532,10 +4028,12 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             </div>
           )}
 
+          {/* Laptop: extras and à la carte side by side */}
+          <div style={isDesktop ? { display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 1fr)", gap: 18, alignItems: "start" } : undefined}>
           {/* ── TODAY'S EXTRAS: Raita / Salad / Sweet ── */}
           {plansAvailable && extraItems.length > 0 && (
             <div style={{ marginBottom: 16 }}>
-              <h2 style={{ fontSize: 14, fontWeight: 800, color: C.ink, marginBottom: 2, display: "flex", alignItems: "center", gap: 6 }}><VegDishIcon variant="katori" size={20} />Today's Extras</h2>
+              <h2 style={{ fontSize: isDesktop ? 16 : 14, fontWeight: 800, color: C.ink, marginBottom: 2, display: "flex", alignItems: "center", gap: 6 }}><VegDishIcon variant="katori" size={20} />Today's Extras</h2>
               <div style={{ fontSize: 11.5, color: C.inkMid, marginBottom: 10 }}>Optional add-ons, charged separately — not needed for the sides already included in your plan.</div>
               <div className="ht-card slide-in" style={{ padding: 20 }}>
                 {extraItems.map(item => (
@@ -3557,8 +4055,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
           {/* ── À LA CARTE ── */}
           {menuItems.length > 0 && (
-            <div style={{ marginBottom: cartCount > 0 ? 16 : 80 }}>
-              {plansAvailable && <h2 style={{ fontSize: 14, fontWeight: 800, color: C.ink, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}><VegDishIcon variant="kadai" size={20} />À la carte</h2>}
+            <div style={{ marginBottom: isDesktop || cartCount > 0 ? 16 : 80 }}>
+              {plansAvailable && <h2 style={{ fontSize: isDesktop ? 16 : 14, fontWeight: 800, color: C.ink, marginBottom: 10, display: "flex", alignItems: "center", gap: 6 }}><VegDishIcon variant="kadai" size={20} />À la carte</h2>}
               <div className="ht-card slide-in" style={{ padding: 20 }}>
                 {menuItems.map(item => (
                   <div key={item.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "14px 0", borderBottom: `1px solid ${C.border}` }}>
@@ -3576,14 +4074,107 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
               </div>
             </div>
           )}
+          </div>
+          </div>
+
+          {/* Laptop: "Your order" panel — stays in view while the menu scrolls */}
+          {isDesktop && (
+            <aside className="ht-card" style={{ position: "sticky", top: 20, padding: 20 }}>
+              <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: 22, fontWeight: 800, color: HC.brown, marginBottom: 4 }}>Your order</h2>
+              {cartCount === 0 ? (
+                <p style={{ fontSize: 13, color: C.inkMid, lineHeight: 1.5, padding: "4px 0 2px" }}>
+                  Add a meal plan or a dish and it will show up here.
+                </p>
+              ) : (
+                <>
+                  <div style={{ fontSize: 12.5, color: C.inkMid, marginBottom: 4 }}>{cartCount} item{cartCount > 1 ? "s" : ""}</div>
+                  {Object.entries(cart).filter(([, q]) => q > 0).map(([id, q]) => {
+                    const item = allSellableItems.find(i => i.id === id);
+                    if (!item) return null;
+                    return (
+                      <div key={id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "10px 0", borderBottom: `1px solid ${C.border}` }}>
+                        <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                          <div style={{ fontSize: 13.5, fontWeight: 600, color: C.ink }}>{item.name}</div>
+                          <div style={{ fontSize: 12.5, color: C.saffron, fontWeight: 700 }}>₹{item.price}</div>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                          <button className="ht-btn btn-secondary btn-sm" style={qtyBtn} onClick={() => setQty(id, -1)} aria-label={`Remove one ${item.name}`}>−</button>
+                          <span style={{ fontSize: 14, fontWeight: 700, minWidth: 18, textAlign: "center", color: C.ink }}>{q}</span>
+                          <button className="ht-btn btn-primary btn-sm" style={qtyBtn} onClick={() => setQty(id, 1)} aria-label={`Add one ${item.name}`}>+</button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  <label style={{ fontSize: 13, fontWeight: 700, color: C.ink, display: "block", margin: "14px 0 8px" }}>
+                    📝 Special Instructions <span style={{ fontWeight: 400, color: C.inkLight, fontSize: 11 }}>(optional)</span>
+                  </label>
+                  <textarea
+                    className="ht-input"
+                    placeholder="e.g. less spicy, no onion, extra raita..."
+                    value={specialInstructions}
+                    onChange={e => setSpecialInstructions(e.target.value.slice(0, 200))}
+                    rows={3}
+                    style={{ resize: "vertical", fontFamily: "inherit", lineHeight: 1.4 }}
+                  />
+                  <div style={{ fontSize: 10, color: C.inkLight, marginTop: 4, textAlign: "right" }}>
+                    {specialInstructions.length}/200
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", margin: "12px 0", paddingTop: 12, borderTop: `1px dashed ${HC.dash}` }}>
+                    <span style={{ fontSize: 14, color: C.inkMid }}>Total</span>
+                    <span style={{ fontSize: 24, fontWeight: 800, color: C.ink }}>₹{cartTotal}</span>
+                  </div>
+                  <button className="ht-btn btn-primary btn-lg btn-full" onClick={proceed}>
+                    Proceed to Order →
+                  </button>
+                </>
+              )}
+            </aside>
+          )}
+          </div>
 
           {planChoiceModal && (
             <PlanChoiceModal
+              key={reorderMeal ? `reorder-${reorder.meals.length}` : planChoiceModal}
               plan={planChoiceModal}
               planConfig={planConfig}
-              onAdd={addPlanToCart}
-              onClose={() => setPlanChoiceModal(null)}
+              preset={reorderMeal?.preset || null}
+              qty={reorderMeal?.qty || 1}
+              onAdd={reorderMeal
+                ? (id, name, price) => { addPlanToCart(id, name, price, reorderMeal.qty); finishReorderMeal(); }
+                : addPlanToCart}
+              // Cancelling during Order Again stops it there: the customer is left
+              // on today's menu with whatever was already added (no "not available" notice).
+              onClose={() => { setPlanChoiceModal(null); if (reorderMeal) setReorder(null); }}
             />
+          )}
+
+          {reorderNotice && (
+            <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) setReorderNotice(null); }}>
+              <div className="modal-sheet">
+                <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
+                <h2 style={{ fontSize: 18, fontWeight: 800, color: C.ink, marginBottom: 6 }}>
+                  {reorderNotice.empty ? "Not available today" : "A few items aren't available today"}
+                </h2>
+                {reorderNotice.unavailable.length > 0 && (
+                  <ul style={{ margin: "0 0 12px", paddingLeft: 18, fontSize: 14, color: C.inkMid, lineHeight: 1.7 }}>
+                    {reorderNotice.unavailable.map((n, i) => <li key={i}>{n}</li>)}
+                  </ul>
+                )}
+                <p style={{ fontSize: 13, color: C.inkMid, marginBottom: 18 }}>
+                  {reorderNotice.empty
+                    ? "Nothing from that order could be added. Have a look at today's menu instead."
+                    : "These weren't added to your cart. Everything else is in your cart at today's prices — you can add something else from the menu."}
+                </p>
+                {!reorderNotice.empty && (
+                  <button className="ht-btn btn-primary btn-full btn-lg" onClick={() => { setReorderNotice(null); setShowModal(true); }}>
+                    Continue to checkout · ₹{cartTotal}
+                  </button>
+                )}
+                <button className="ht-btn btn-ghost btn-full btn-sm" style={{ marginTop: 8 }} onClick={() => setReorderNotice(null)}>
+                  Browse today's menu
+                </button>
+              </div>
+            </div>
           )}
 
           {showExtrasPrompt && (
@@ -3605,8 +4196,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             />
           )}
 
-          {/* Special Instructions — only show after items added */}
-          {cartCount > 0 && (
+          {/* Special Instructions — only show after items added (laptops: in the Your order panel) */}
+          {cartCount > 0 && !isDesktop && (
             <div className="ht-card slide-in" style={{ padding: 20, marginBottom: 80 }}>
               <label style={{ fontSize: 13, fontWeight: 700, color: C.ink, display: "block", marginBottom: 8 }}>
                 📝 Special Instructions <span style={{ fontWeight: 400, color: C.inkLight, fontSize: 11 }}>(optional)</span>
@@ -3625,14 +4216,14 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             </div>
           )}
 
-          {/* Sticky cart bar — opens modal */}
-          {cartCount > 0 && (
+          {/* Sticky cart bar — opens modal (phones only; laptops use the Your order panel) */}
+          {cartCount > 0 && !isDesktop && (
             <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: C.white, borderTop: `1px solid ${C.border}`, padding: "14px 20px", display: "flex", justifyContent: "space-between", alignItems: "center", boxShadow: "0 -4px 20px rgba(0,0,0,0.08)", zIndex: 100 }}>
               <div>
                 <div style={{ fontSize: 13, color: C.inkMid }}>{cartCount} item{cartCount > 1 ? "s" : ""}</div>
                 <div style={{ fontSize: 18, fontWeight: 800, color: C.ink }}>₹{cartTotal}</div>
               </div>
-              <button className="ht-btn btn-primary btn-lg" onClick={() => (extraItems.length > 0 ? setShowExtrasPrompt(true) : setShowModal(true))}>
+              <button className="ht-btn btn-primary btn-lg" onClick={proceed}>
                 Proceed to Order →
               </button>
             </div>
@@ -3649,9 +4240,18 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             promoCodes={promoCodes}
             referralConfig={referralConfig}
             customers={customers}
+            account={account.signedIn ? account : null}
+            onSignIn={() => setCheckoutLogin(true)}
+            wide={isDesktop}
             onConfirm={handleConfirmOrder}
             onClose={() => setShowModal(false)}
           />
+        )}
+        {/* Sign-in over the checkout sheet, so the cart and typed details stay put */}
+        {showModal && checkoutLogin && (
+          <div style={{ position: "fixed", inset: 0, zIndex: 600, overflowY: "auto" }}>
+            <MyHomelyLogin supabase={supabase} wide={isDesktop} backLabel="← Checkout" onSignedIn={() => setCheckoutLogin(false)} onClose={() => setCheckoutLogin(false)} />
+          </div>
         )}
       </div>
     );
@@ -3685,6 +4285,11 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const startIdx = dayOfYear % ALL_TESTIMONIALS.length;
   const shownTestimonials = Array.from({ length: 5 }, (_, i) => ALL_TESTIMONIALS[(startIdx + i) % ALL_TESTIMONIALS.length]);
 
+  // Laptop layout (isDesktop): sections below the hero share its 980px width and sit
+  // side by side; phones keep the single 420px column. Reviews show 3 at once, no carousel.
+  const secW = isDesktop ? 980 : 420;
+  const reviews = isDesktop ? shownTestimonials.slice(0, 3) : shownTestimonials;
+
   return (
     <div style={{ background: HC.cream, minHeight: "100vh", fontFamily: "'Nunito', system-ui, sans-serif", color: HC.brown, overflowX: "hidden" }}>
       <style>{`
@@ -3710,7 +4315,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       `}</style>
 
       {/* ═══════ SECTION 1 — HEADER (logo + wordmark) ═══════ */}
-      <div style={{ maxWidth: 420, margin: "0 auto", padding: "18px 14px 0" }}>
+      <div style={{ maxWidth: secW, margin: "0 auto", padding: "14px 14px 0" }}>
         <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
           <img
             src="/logo.png"
@@ -3756,7 +4361,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       }}>
         {/* Background tiffin illustration — mobile only */}
         {!isDesktop && (
-          <div style={{ position: "absolute", bottom: 44, right: -44, width: 270, zIndex: 0, pointerEvents: "none" }}>
+          <div style={{ position: "absolute", bottom: 119, right: -44, width: 270, zIndex: 0, pointerEvents: "none" }}>
             <HeroTiffinArt />
           </div>
         )}
@@ -3818,35 +4423,85 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             <div style={{ fontSize: 11.5, color: HC.brownMid, fontWeight: 600 }}>500+ Happy Customers</div>
           </div>
 
-          <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: 10, alignItems: "stretch" }}>
             <button className={(kitchenOpen && menuAvailable) ? "h5-order-beat" : undefined} onClick={() => { if (unratedOrder) { setShowRatingModal(true); } else { setStep("order"); } }} disabled={!kitchenOpen || !menuAvailable} style={{
+              flex: "1.15 1 0", minWidth: 0,
               background: HC.orange,
               color: "#fff",
               border: `1.5px solid ${HC.orange}`,
-              padding: isDesktop ? "14px 32px" : "10px 22px",
+              padding: isDesktop ? "14px 18px" : "11px 10px",
               borderRadius: 12,
               fontFamily: "'Nunito', sans-serif", fontWeight: 800,
               fontSize: isDesktop ? 17 : 15,
-              display: "inline-flex", alignItems: "center", gap: 8,
+              display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7, whiteSpace: "nowrap",
               cursor: (kitchenOpen && menuAvailable) ? "pointer" : "not-allowed",
               opacity: (kitchenOpen && menuAvailable) ? 1 : 0.5,
             }}>
-              <CartIcon s={16} c="#fff" /> Order Now
+              <ForkKnifeIcon s={isDesktop ? 19 : 17} /> Order Now <ArrowRightIcon s={isDesktop ? 17 : 15} />
             </button>
             <button onClick={() => setShowContact(true)} style={{
-              background: "transparent",
-              color: HC.brownDark,
-              border: `1.5px solid ${HC.brownDark}`,
-              padding: isDesktop ? "14px 22px" : "10px 18px",
-              borderRadius: 10,
+              flex: "1 1 0", minWidth: 0,
+              background: HC.card,
+              color: HC.brown,
+              border: `1.5px solid ${HC.orange}`,
+              padding: isDesktop ? "14px 16px" : "11px 10px",
+              borderRadius: 12,
               fontFamily: "'Nunito', sans-serif", fontWeight: 800,
-              fontSize: isDesktop ? 15 : 14,
-              display: "inline-flex", alignItems: "center", gap: 6,
+              fontSize: isDesktop ? 16 : 14,
+              display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 7, whiteSpace: "nowrap",
               cursor: "pointer",
             }}>
-              📞 Contact Us
+              <ChatIcon s={isDesktop ? 18 : 17} /> Contact Us
             </button>
           </div>
+
+          {/* My Homely — customer account card (login / profile entry point) */}
+          {(() => {
+            const signedIn = account.signedIn;
+            const firstName = (account.profile?.name || "").trim().split(/\s+/)[0];
+            const loy = account.rewards?.loyalty;
+            const freeMeals = (loy?.vouchers || []).filter(v => v.status === "available").length;
+            const subtitle = signedIn && loy?.enabled
+              ? `${loy.balance} Homely Points${freeMeals ? ` · ${freeMeals} free meal${freeMeals > 1 ? "s" : ""}` : ""}`
+              : "Orders, favourites & reward points";
+            return (
+              <button
+                onClick={() => setStep("homely")}
+                aria-label={signedIn ? "Open My Homely" : "Login to My Homely"}
+                style={{
+                  width: "100%", marginTop: 12, textAlign: "left",
+                  display: "flex", alignItems: "center", gap: 12,
+                  background: HC.card, border: "1px solid #EADBC6", borderRadius: 14,
+                  padding: isDesktop ? "12px 16px" : "10px 12px",
+                  fontFamily: "'Nunito', sans-serif", color: HC.brown, cursor: "pointer",
+                }}
+              >
+                <span style={{
+                  width: 42, height: 42, borderRadius: "50%", flexShrink: 0,
+                  display: "inline-flex", alignItems: "center", justifyContent: "center",
+                  background: signedIn ? HC.orange : HC.peach, color: "#fff", fontWeight: 800, fontSize: 18,
+                }}>
+                  {signedIn && firstName ? firstName[0].toUpperCase() : <UserIcon s={21} c={signedIn ? "#fff" : HC.brown} />}
+                </span>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span style={{ display: "block", fontFamily: "'Playfair Display', Georgia, serif", fontWeight: 800, fontSize: 16.5, lineHeight: 1.2 }}>
+                    {signedIn && firstName ? `Hi, ${firstName}` : "My Homely"}
+                  </span>
+                  <span style={{ display: "block", fontSize: 12.5, color: HC.brownMid, marginTop: 2, lineHeight: 1.35 }}>
+                    {subtitle}
+                  </span>
+                </span>
+                <span style={{
+                  flexShrink: 0, display: "inline-flex", alignItems: "center", gap: 5,
+                  border: `1.5px solid ${HC.orange}`, borderRadius: 10, padding: "6px 11px",
+                  background: signedIn ? HC.orange : "transparent", color: signedIn ? "#fff" : HC.brown,
+                  fontWeight: 800, fontSize: 13.5,
+                }}>
+                  {signedIn ? "Open" : "Login"} <ArrowRightIcon s={13} c={signedIn ? "#fff" : HC.brown} />
+                </span>
+              </button>
+            );
+          })()}
         </div>
 
         {/* RIGHT — tiffin image (desktop only) */}
@@ -3859,33 +4514,41 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
       {/* Kitchen paused / closed / menu not published banners (only when relevant) */}
       {kitchenPause ? (
-        <PausedBanner pause={kitchenPause} />
+        <PausedBanner pause={kitchenPause} wide={isDesktop} />
       ) : !kitchenOpen ? (
-        <div style={{ maxWidth: 420, margin: "18px auto 0", padding: "0 14px" }}>
+        <div style={{ maxWidth: secW, margin: "18px auto 0", padding: "0 14px" }}>
           <div style={{
             background: "#FBF1F0", border: "2px dashed #E6B3B0", borderRadius: 18,
-            padding: "20px 20px", textAlign: "center",
+            padding: isDesktop ? "18px 24px" : "20px 20px", textAlign: isDesktop ? "left" : "center",
+            ...(isDesktop ? { display: "flex", alignItems: "center", gap: 18 } : {}),
           }}>
             <div style={{ fontSize: 34 }}>🍴</div>
-            <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: 20, color: "#B23A34", margin: "8px 0 4px" }}>Kitchen is Closed</h2>
-            <div style={{ fontSize: 13, color: HC.brownMid, fontWeight: 600 }}>We're not accepting orders right now. Please check back later.</div>
+            <div>
+              <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: 20, color: "#B23A34", margin: isDesktop ? "0 0 2px" : "8px 0 4px" }}>Kitchen is Closed</h2>
+              <div style={{ fontSize: isDesktop ? 14 : 13, color: HC.brownMid, fontWeight: 600 }}>We're not accepting orders right now. Please check back later.</div>
+            </div>
           </div>
         </div>
       ) : !menuAvailable ? (
-        <div style={{ maxWidth: 420, margin: "18px auto 0", padding: "0 14px" }}>
+        <div style={{ maxWidth: secW, margin: "18px auto 0", padding: "0 14px" }}>
           <div style={{
             background: HC.card, border: `2px dashed ${HC.dash}`, borderRadius: 18,
-            padding: "20px 20px", textAlign: "center",
+            padding: isDesktop ? "18px 24px" : "20px 20px", textAlign: isDesktop ? "left" : "center",
+            ...(isDesktop ? { display: "flex", alignItems: "center", gap: 18 } : {}),
           }}>
             <div style={{ fontSize: 34 }}>⏳</div>
-            <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: 20, color: HC.brown, margin: "8px 0 4px" }}>Menu Not Published Yet</h2>
-            <div style={{ fontSize: 13, color: HC.brownMid, fontWeight: 600 }}>Check back soon — today's menu will appear here once it's published.</div>
+            <div>
+              <h2 style={{ fontFamily: "'Playfair Display', Georgia, serif", fontSize: 20, color: HC.brown, margin: isDesktop ? "0 0 2px" : "8px 0 4px" }}>Menu Not Published Yet</h2>
+              <div style={{ fontSize: isDesktop ? 14 : 13, color: HC.brownMid, fontWeight: 600 }}>Check back soon — today's menu will appear here once it's published.</div>
+            </div>
           </div>
         </div>
       ) : null}
 
       {/* ═══════ SECTION 8A — TRACK YOUR ORDER ═══════ */}
-      <div style={{ maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+      <div style={{ maxWidth: secW, margin: "20px auto 0", padding: "0 14px" }}>
+        {/* Laptop: track card | the two tiles, side by side */}
+        <div style={isDesktop ? { display: "grid", gridTemplateColumns: "1.3fr 1fr", gap: 16 } : undefined}>
         <div
           onClick={() => {
             if (trackActiveOrder) {
@@ -3896,17 +4559,17 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           style={{
             background: "linear-gradient(135deg, #FFF2DE 0%, #FBE4C0 100%)",
             borderRadius: 20, border: `1.5px solid ${HC.orange}`,
-            padding: "14px 14px 12px", boxShadow: "0 6px 18px rgba(224, 115, 26, 0.14)",
-            display: "flex", alignItems: "center", gap: 12,
+            padding: isDesktop ? "20px" : "14px 14px 12px", boxShadow: "0 6px 18px rgba(224, 115, 26, 0.14)",
+            display: "flex", alignItems: "center", gap: isDesktop ? 16 : 12,
             cursor: trackActiveOrder ? "pointer" : "default",
           }}
         >
           <div style={{
-            width: 46, height: 46, borderRadius: "50%", background: "#fff",
+            width: isDesktop ? 58 : 46, height: isDesktop ? 58 : 46, borderRadius: "50%", background: "#fff",
             display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
             border: `2px solid ${HC.orange}`, position: "relative",
           }}>
-            <span style={{ fontSize: 22, lineHeight: 1 }}>🥡</span>
+            <span style={{ fontSize: isDesktop ? 28 : 22, lineHeight: 1 }}>🥡</span>
             <span style={{
               position: "absolute", top: -4, right: -4, fontSize: 14, lineHeight: 1,
               filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.15))",
@@ -3915,14 +4578,14 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{
-              fontFamily: "'Nunito', sans-serif", fontSize: 10, fontWeight: 800,
+              fontFamily: "'Nunito', sans-serif", fontSize: isDesktop ? 11 : 10, fontWeight: 800,
               color: HC.orange, letterSpacing: 1, textTransform: "uppercase",
             }}>Track Your Order</div>
             {trackActiveOrder ? (
               <>
                 <div style={{
                   fontFamily: "'Playfair Display', Georgia, serif",
-                  fontWeight: 800, fontSize: 15, color: HC.brown, lineHeight: 1.2, marginTop: 2,
+                  fontWeight: 800, fontSize: isDesktop ? 19 : 15, color: HC.brown, lineHeight: 1.2, marginTop: 2,
                 }}>
                   {trackActiveOrder.status === "pending" &&
                     ((nowTick - new Date(trackActiveOrder.createdAt).getTime()) > 15 * 60 * 1000
@@ -3961,9 +4624,9 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
               <>
                 <div style={{
                   fontFamily: "'Playfair Display', Georgia, serif",
-                  fontWeight: 800, fontSize: 15, color: HC.brown, lineHeight: 1.2, marginTop: 2,
+                  fontWeight: 800, fontSize: isDesktop ? 19 : 15, color: HC.brown, lineHeight: 1.2, marginTop: 2,
                 }}>No active orders yet</div>
-                <div style={{ fontFamily: "'Nunito', sans-serif", fontSize: 11.5, color: HC.brown, opacity: 0.75, marginTop: 2 }}>
+                <div style={{ fontFamily: "'Nunito', sans-serif", fontSize: isDesktop ? 13 : 11.5, color: HC.brown, opacity: 0.75, marginTop: 2 }}>
                   Your next tiffin is one tap away →
                 </div>
               </>
@@ -3976,12 +4639,12 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         </div>
 
         {/* Order updates + Install app tiles — always shown */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 10 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: isDesktop ? 12 : 8, marginTop: isDesktop ? 0 : 10 }}>
           <button
             className={notifStatus !== "granted" && !notifBusy ? "h5-notif-btn" : undefined}
             onClick={handleNotifTileClick}
             style={{
-              minWidth: 0, textAlign: "left", padding: 10, borderRadius: 14,
+              minWidth: 0, textAlign: "left", padding: isDesktop ? 16 : 10, borderRadius: isDesktop ? 18 : 14,
               fontFamily: "'Nunito', sans-serif",
               background: notifStatus === "granted" ? "#E8F5E9" : HC.orange,
               border: `1.5px solid ${notifStatus === "granted" ? "#2E7D32" : HC.orange}`,
@@ -3990,13 +4653,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
               opacity: notifBusy ? 0.7 : 1,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 800, fontSize: 13, lineHeight: 1.2 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 800, fontSize: isDesktop ? 15 : 13, lineHeight: 1.2 }}>
               {notifStatus === "granted" ? "✓ Updates on" : notifBusy ? "Enabling…" : (
                 <><span className="h5-notif-bell" style={{ fontSize: 15 }}>🔔</span>Order updates</>
               )}
             </div>
             <div style={{
-              display: "flex", alignItems: "center", gap: 5, marginTop: 4, fontSize: 11,
+              display: "flex", alignItems: "center", gap: 5, marginTop: 4, fontSize: isDesktop ? 12.5 : 11,
               color: notifStatus === "granted" ? "#2E7D32" : "#FFE9D4",
             }}>
               <span className={notifStatus === "granted" ? undefined : "h5-live-dot"} style={{
@@ -4010,14 +4673,14 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           <button
             onClick={handleInstallClick}
             style={{
-              minWidth: 0, textAlign: "left", padding: 10, borderRadius: 14,
+              minWidth: 0, textAlign: "left", padding: isDesktop ? 16 : 10, borderRadius: isDesktop ? 18 : 14,
               fontFamily: "'Nunito', sans-serif",
               background: "#fff", border: `1.5px solid ${isStandalone ? "#2E7D32" : HC.orange}`,
               color: HC.brown, cursor: isStandalone ? "default" : "pointer",
             }}
           >
             <div style={{
-              display: "flex", alignItems: "center", gap: 6, fontWeight: 800, fontSize: 13, lineHeight: 1.2,
+              display: "flex", alignItems: "center", gap: 6, fontWeight: 800, fontSize: isDesktop ? 15 : 13, lineHeight: 1.2,
               color: isStandalone ? "#2E7D32" : HC.orange,
             }}>
               {isStandalone ? "✓ App installed" : (
@@ -4030,12 +4693,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                 </>
               )}
             </div>
-            <div style={{ marginTop: 4, fontSize: 11, color: HC.brownMid }}>
+            <div style={{ marginTop: 4, fontSize: isDesktop ? 12.5 : 11, color: HC.brownMid }}>
               {isStandalone ? "You're using the app" : "Order in one tap"}
             </div>
           </button>
         </div>
-        <div style={{ marginTop: 7, fontSize: 11, color: HC.brownMid, lineHeight: 1.4 }}>
+        </div>
+        <div style={{ marginTop: isDesktop ? 10 : 7, fontSize: isDesktop ? 12 : 11, color: HC.brownMid, lineHeight: 1.4, textAlign: isDesktop ? "center" : undefined }}>
           Accepted → Preparing → Ready → Dispatched → Delivered
         </div>
 
@@ -4068,7 +4732,9 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       </div>
 
       {/* ═══════ SECTION 3A — HOMELY REWARD POINTS (coming soon) ═══════ */}
-      <div style={{ maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+      {/* Laptop: Homely Gold | Reward Points side by side (Gold first via order) */}
+      <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 28 } : undefined}>
+      <div style={isDesktop ? { order: 1 } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
         <img
           src="/rewards-banner.jpg"
           alt={REWARDS_ALT}
@@ -4080,10 +4746,10 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       </div>
 
       {/* ═══════ SECTION 3B — HOMELY GOLD LAUNCH BANNER ═══════ */}
-      <div style={{ maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+      <div style={isDesktop ? undefined : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
         <div style={{
           position: "relative",
-          aspectRatio: "3 / 4",
+          aspectRatio: isDesktop ? "720 / 1004" : "3 / 4",
           borderRadius: 20,
           overflow: "hidden",
           boxShadow: "0 6px 20px rgba(59,42,26,0.25)",
@@ -4102,10 +4768,10 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             position: "absolute", inset: 0,
             background: "linear-gradient(to bottom, rgba(59,42,26,0.15) 0%, rgba(59,42,26,0.15) 40%, rgba(59,42,26,0.96) 78%, rgba(59,42,26,0.98) 100%)",
           }} />
-          <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: 16 }}>
+          <div style={{ position: "absolute", left: 0, right: 0, bottom: 0, padding: isDesktop ? 26 : 16 }}>
             <div style={{
               fontFamily: "'Nunito', sans-serif",
-              fontSize: 9,
+              fontSize: isDesktop ? 11 : 9,
               letterSpacing: 1.5,
               textTransform: "uppercase",
               color: HC.orange,
@@ -4115,7 +4781,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             </div>
             <div style={{
               fontFamily: "'Playfair Display', serif",
-              fontSize: 22,
+              fontSize: isDesktop ? 30 : 22,
               fontWeight: 800,
               color: "#fff",
               margin: "2px 0 6px",
@@ -4124,7 +4790,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             </div>
             <div style={{
               fontFamily: "'Nunito', sans-serif",
-              fontSize: 11.5,
+              fontSize: isDesktop ? 14 : 11.5,
               fontWeight: 700,
               color: "#F6EFE1",
               lineHeight: 1.35,
@@ -4136,18 +4802,18 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             <div style={{
               display: "inline-block",
               fontFamily: "'Nunito', sans-serif",
-              fontSize: 11,
+              fontSize: isDesktop ? 13 : 11,
               fontWeight: 800,
               color: HC.brown,
               background: HC.orange,
-              padding: "3px 9px",
+              padding: isDesktop ? "4px 12px" : "3px 9px",
               borderRadius: 20,
               marginBottom: 10,
             }}>
               Now starts at ₹{planConfig.prices.gold}
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 5, marginBottom: 12 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: isDesktop ? 7 : 5, marginBottom: isDesktop ? 16 : 12 }}>
               {[
                 { text: "Premium sabji every day", tag: true },
                 { text: "Desi ghee chapatis / parathas" },
@@ -4166,7 +4832,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                   </div>
                   <span style={{
                     fontFamily: "'Nunito', sans-serif",
-                    fontSize: 12,
+                    fontSize: isDesktop ? 14 : 12,
                     fontWeight: 700,
                     color: "#F6EFE1",
                   }}>
@@ -4176,7 +4842,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                     <span style={{
                       background: HC.orange,
                       color: HC.brown,
-                      fontSize: 6.5,
+                      fontSize: isDesktop ? 8.5 : 6.5,
                       fontWeight: 800,
                       padding: "2px 6px",
                       borderRadius: 20,
@@ -4198,9 +4864,9 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                 color: "#fff",
                 border: "none",
                 borderRadius: 10,
-                padding: "10px 0",
+                padding: isDesktop ? "13px 0" : "10px 0",
                 fontFamily: "'Nunito', sans-serif",
-                fontSize: 13,
+                fontSize: isDesktop ? 15 : 13,
                 fontWeight: 800,
                 cursor: "pointer",
               }}
@@ -4210,38 +4876,39 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           </div>
         </div>
       </div>
+      </div>
 
       {/* ═══════ SECTION 4 — WHY CHOOSE HOMELY TIFFINS ═══════ */}
-      <div style={{ maxWidth: 420, margin: "28px auto 0", padding: "0 14px" }}>
-        <div style={{ textAlign: "center", marginBottom: 16 }}>
+      <div style={{ maxWidth: secW, margin: isDesktop ? "48px auto 0" : "28px auto 0", padding: "0 14px" }}>
+        <div style={{ textAlign: "center", marginBottom: isDesktop ? 22 : 16 }}>
           <div style={{
             fontFamily: "'Playfair Display', Georgia, serif",
-            fontWeight: 800, fontSize: 22, color: HC.brown, lineHeight: 1.2,
+            fontWeight: 800, fontSize: isDesktop ? 30 : 22, color: HC.brown, lineHeight: 1.2,
           }}>
             Why Choose <span style={{ color: HC.orange }}>Homely Tiffins?</span>
           </div>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: isDesktop ? 18 : 8 }}>
           {[
             { icon: "🏠", desc: "Home cooked by Anita Aunty" },
             { icon: "🌿", desc: "Fresh and quality ingredients" },
-            { icon: <VegDishIcon variant="katori" size={30} />, desc: "Fresh food with no preservatives" },
+            { icon: <VegDishIcon variant="katori" size={isDesktop ? 44 : 30} />, desc: "Fresh food with no preservatives" },
             { icon: "🛵", desc: "Delivered hot with care. Daily" },
           ].map((r, i) => (
             <div key={i} style={{
-              background: "#fff", borderRadius: 14, padding: "12px 8px 10px",
+              background: "#fff", borderRadius: isDesktop ? 18 : 14, padding: isDesktop ? "24px 16px 20px" : "12px 8px 10px",
               border: `1px solid ${HC.dash}`, boxShadow: "0 3px 10px rgba(59, 42, 26, 0.04)",
-              display: "flex", flexDirection: "column", alignItems: "center", gap: 8, textAlign: "center",
+              display: "flex", flexDirection: "column", alignItems: "center", gap: isDesktop ? 12 : 8, textAlign: "center",
             }}>
               <div style={{
-                width: 44, height: 44, borderRadius: 12, background: HC.cream,
+                width: isDesktop ? 64 : 44, height: isDesktop ? 64 : 44, borderRadius: isDesktop ? 16 : 12, background: HC.cream,
                 display: "flex", alignItems: "center", justifyContent: "center",
-                fontSize: 24, lineHeight: 1,
+                fontSize: isDesktop ? 34 : 24, lineHeight: 1,
               }}>{r.icon}</div>
               <div style={{
                 fontFamily: "'Nunito', sans-serif",
-                fontSize: 9.5, fontWeight: 700, color: HC.brown, lineHeight: 1.25,
+                fontSize: isDesktop ? 14.5 : 9.5, fontWeight: 700, color: HC.brown, lineHeight: 1.25,
               }}>{r.desc}</div>
             </div>
           ))}
@@ -4249,19 +4916,19 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       </div>
 
       {/* ═══════ SECTION 5 — MEET ANITA AUNTY ═══════ */}
-      <div style={{ maxWidth: 420, margin: "28px auto 0", padding: "0 14px" }}>
+      <div style={{ maxWidth: secW, margin: isDesktop ? "48px auto 0" : "28px auto 0", padding: "0 14px" }}>
         <div style={{
           background: "#FBF3E3", borderRadius: 22,
           border: `1.5px solid ${HC.brown}`, boxShadow: "0 6px 18px rgba(59, 42, 26, 0.10)",
           overflow: "hidden", display: "grid",
-          gridTemplateColumns: "1fr 1fr", gridTemplateRows: "auto auto",
+          gridTemplateColumns: isDesktop ? "380px 1fr" : "1fr 1fr", gridTemplateRows: "auto auto",
         }}>
-          <div style={{ padding: "12px 6px 12px 12px" }}>
+          <div style={isDesktop ? { padding: 18, gridRow: "1 / span 2" } : { padding: "12px 6px 12px 12px" }}>
             <img
               src={AUNTY_SRC}
               alt="Anita Aunty in her kitchen"
               style={{
-                width: "100%", height: 130, objectFit: "cover", objectPosition: "center 25%",
+                width: "100%", height: isDesktop ? "100%" : 130, minHeight: isDesktop ? 300 : undefined, objectFit: "cover", objectPosition: "center 25%",
                 display: "block", borderRadius: 14, border: `2px solid ${HC.brown}`,
                 boxShadow: "0 3px 10px rgba(59, 42, 26, 0.15)",
               }}
@@ -4269,29 +4936,29 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           </div>
 
           <div style={{
-            padding: "18px 16px",
-            display: "flex", flexDirection: "column", justifyContent: "center",
+            padding: isDesktop ? "34px 36px 0 18px" : "18px 16px",
+            display: "flex", flexDirection: "column", justifyContent: isDesktop ? "flex-end" : "center",
           }}>
             <div style={{
               fontFamily: "'Playfair Display', Georgia, serif",
-              fontWeight: 800, fontSize: 20, color: HC.brown, lineHeight: 1.15,
+              fontWeight: 800, fontSize: isDesktop ? 34 : 20, color: HC.brown, lineHeight: 1.15,
             }}>
               Meet <span style={{ color: HC.orange }}>Anita Aunty</span>
             </div>
             <div style={{
               fontFamily: "'Dancing Script', cursive",
-              fontSize: 16, color: HC.orange, marginTop: 4, lineHeight: 1.2,
+              fontSize: isDesktop ? 22 : 16, color: HC.orange, marginTop: 4, lineHeight: 1.2,
             }}>the heart of the kitchen ❤️</div>
             <div style={{ width: 32, height: 2, background: HC.orange, borderRadius: 2, marginTop: 8 }} />
           </div>
 
           <div style={{
-            gridColumn: "1 / -1", padding: "16px 18px 18px",
-            borderTop: `1px dashed ${HC.dash}`,
+            gridColumn: isDesktop ? 2 : "1 / -1", padding: isDesktop ? "18px 36px 34px 18px" : "16px 18px 18px",
+            borderTop: isDesktop ? "none" : `1px dashed ${HC.dash}`,
           }}>
             <div style={{
               fontFamily: "'Nunito', sans-serif",
-              fontSize: 12, color: HC.brown, lineHeight: 1.6,
+              fontSize: isDesktop ? 16 : 12, color: HC.brown, lineHeight: isDesktop ? 1.75 : 1.6,
             }}>
               For as long as she can remember, Anita Aunty has found joy in cooking for others.
               What began as preparing meals for family and friends has grown into Homely Tiffins—a
@@ -4303,28 +4970,28 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       </div>
 
       {/* ═══════ SECTION 6 — TESTIMONIALS ═══════ */}
-      <div style={{ maxWidth: 420, margin: "32px auto 0" }}>
-        <div style={{ textAlign: "center", marginBottom: 16, padding: "0 14px" }}>
+      <div style={{ maxWidth: secW, margin: isDesktop ? "48px auto 0" : "32px auto 0" }}>
+        <div style={{ textAlign: "center", marginBottom: isDesktop ? 22 : 16, padding: "0 14px" }}>
           <div style={{
             fontFamily: "'Playfair Display', Georgia, serif",
-            fontWeight: 800, fontSize: 22, color: HC.brown, lineHeight: 1.2,
+            fontWeight: 800, fontSize: isDesktop ? 30 : 22, color: HC.brown, lineHeight: 1.2,
           }}>Loved by our <span style={{ color: HC.orange }}>Neighbours</span></div>
           <div style={{
             fontFamily: "'Dancing Script', cursive",
-            fontSize: 16, color: HC.orange, marginTop: 4,
+            fontSize: isDesktop ? 21 : 16, color: HC.orange, marginTop: 4,
           }}>what the society is saying</div>
         </div>
 
-        <div className="h5-testimonials" style={{
+        <div className="h5-testimonials" style={isDesktop ? { display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 18, padding: "4px 14px 16px" } : {
           display: "flex", gap: 12, overflowX: "auto",
           padding: "4px 14px 16px", scrollSnapType: "x mandatory",
           WebkitOverflowScrolling: "touch",
         }}>
-          {shownTestimonials.map((t, i) => (
+          {reviews.map((t, i) => (
             <div key={i} style={{
-              background: "#fff", borderRadius: 18, padding: "16px 16px 14px",
+              background: "#fff", borderRadius: 18, padding: isDesktop ? 22 : "16px 16px 14px",
               border: `1px solid ${HC.dash}`, boxShadow: "0 4px 14px rgba(59, 42, 26, 0.06)",
-              minWidth: 260, maxWidth: 260, scrollSnapAlign: "start",
+              ...(isDesktop ? {} : { minWidth: 260, maxWidth: 260, scrollSnapAlign: "start" }),
               display: "flex", flexDirection: "column", gap: 10, flexShrink: 0,
             }}>
               <div style={{
@@ -4335,7 +5002,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
               <div style={{
                 fontFamily: "'Nunito', sans-serif",
-                fontSize: 12, color: HC.brown, lineHeight: 1.5, fontStyle: "italic",
+                fontSize: isDesktop ? 14 : 12, color: HC.brown, lineHeight: 1.5, fontStyle: "italic", flex: isDesktop ? 1 : undefined,
               }}>{t.quote}</div>
 
               <div style={{ display: "flex", gap: 2 }}>
@@ -4366,8 +5033,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           ))}
         </div>
 
-        {/* 5 scroll hint dots */}
-        <div style={{ display: "flex", justifyContent: "center", gap: 6, marginTop: -4 }}>
+        {/* 5 scroll hint dots (phones only — laptops show 3 reviews without scrolling) */}
+        <div style={{ display: isDesktop ? "none" : "flex", justifyContent: "center", gap: 6, marginTop: -4 }}>
           <div style={{ width: 20, height: 4, borderRadius: 2, background: HC.orange }} />
           {[0, 0, 0, 0].map((_, i) => (
             <div key={i} style={{ width: 6, height: 4, borderRadius: 2, background: HC.dash }} />
@@ -4406,7 +5073,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
       {/* Rating popup — shown after "Order Now" is tapped, before moving to the order page */}
       {showRatingModal && unratedOrder && (
-        <div className="modal-backdrop" onClick={e => { if (e.target === e.currentTarget) { setShowRatingModal(false); setStep("order"); } }}>
+        <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) { setShowRatingModal(false); setStep("order"); } }}>
           <div className="modal-sheet">
             <div style={{ width: 40, height: 4, borderRadius: 2, background: C.border, margin: "0 auto 20px" }} />
             <RatingCard
@@ -5380,6 +6047,9 @@ function OrderCard({ order, onAdvance, onReject, now }) {
             {hasInstructions && <span style={{ fontSize: 11, fontWeight: 700, color: "#0D47A1" }}>📝 NOTE</span>}
           </div>
           <div style={{ fontSize: 12, color: C.inkMid }}>{order.tower} · Flat {order.flat} · {order.phone}</div>
+          {order.deliveryInstructions && (
+            <div style={{ fontSize: 12, color: "#0D47A1", fontWeight: 600 }}>🚪 {order.deliveryInstructions}</div>
+          )}
           <div style={{ fontSize: 12, color: C.inkLight }}>
             {fmtTime(order.createdAt)} · #{order.id.slice(-6).toUpperCase()}
             {isActive && (
@@ -5402,6 +6072,15 @@ function OrderCard({ order, onAdvance, onReject, now }) {
               borderRadius: 4, padding: "2px 6px", display: "inline-block",
             }}>
               🏷 {order.promoCode ? `Promo: ${order.promoCode}` : `Referral: ${order.referralCode}`}
+            </div>
+          )}
+          {(order.pointsRedeemed > 0 || order.voucherId) && (
+            <div style={{
+              marginTop: 2, fontSize: 10, fontWeight: 700, color: "#6A1B9A",
+              background: "#F3E5F5", border: "1px solid #E1BEE7",
+              borderRadius: 4, padding: "2px 6px", display: "block",
+            }}>
+              🎁 {[order.voucherId && `Free meal −₹${order.voucherDiscount || 0}`, order.pointsRedeemed > 0 && `${order.pointsRedeemed} pts −₹${order.pointsDiscount || 0}`].filter(Boolean).join(" · ")}
             </div>
           )}
         </div>
@@ -7285,7 +7964,8 @@ function FeedbackPanel({ poll, pollResponses = [], onSavePoll, onTogglePoll, onC
   { phone, name, tower, flat,
     entries: [{ id, date, type:"debit"|"credit", amount, note, orderDetails? }] }
   Balance = Σdebits − Σcredits  (positive = customer owes you)
-  Zero-balance customers are auto-cleared on daily rollover (like orders).
+  Zero-balance (settled) customers are kept, and hidden from the list unless
+  "Show settled" is on or you search for them.
 */
 
 // ── Credit export helpers ──
@@ -7337,6 +8017,7 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
   const [payAmt, setPayAmt]           = useState("");
   const [payNote, setPayNote]         = useState("");
   const [search, setSearch]           = useState("");
+  const [showSettled, setShowSettled] = useState(false);
 
   // Manual debit modal
   const [showDebitModal, setShowDebitModal] = useState(false);
@@ -7375,9 +8056,10 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
     const bal = getBalance(c.entries); return bal > 0 ? s + bal : s;
   }, 0);
 
+  const settledCount = credit.filter(c => c.entries.length > 0 && getBalance(c.entries) === 0).length;
   const sorted = [...credit]
     .filter(c => {
-      if (!search) return true;
+      if (!search) return showSettled || getBalance(c.entries) !== 0;
       return c.name.toLowerCase().includes(search.toLowerCase()) ||
              c.phone.includes(search) ||
              c.tower.toLowerCase().includes(search.toLowerCase());
@@ -7835,13 +8517,21 @@ function CreditLedger({ credit, todayOrders = [], ordersHistory = [], onAddCredi
         placeholder="🔍 Search by name, phone or tower…"
         value={search}
         onChange={e => setSearch(e.target.value)}
-        style={{ marginBottom: 14 }}
+        style={{ marginBottom: settledCount > 0 ? 8 : 14 }}
       />
+      {settledCount > 0 && !search && (
+        <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: C.inkMid, marginBottom: 14, cursor: "pointer" }}>
+          <input type="checkbox" checked={showSettled} onChange={e => setShowSettled(e.target.checked)} style={{ accentColor: C.saffron }} />
+          Show settled customers ({settledCount})
+        </label>
+      )}
 
       {sorted.length === 0 ? (
         <div style={{ textAlign: "center", padding: "40px 0", color: C.inkMid }}>
           <div style={{ fontSize: 36, marginBottom: 8 }}>📒</div>
-          <p style={{ fontSize: 13 }}>No credit records yet.<br />Auto-created when an order is delivered.</p>
+          {settledCount > 0 && !search
+            ? <p style={{ fontSize: 13 }}>Everyone is settled 🎉</p>
+            : <p style={{ fontSize: 13 }}>No credit records yet.<br />Auto-created when an order is delivered.</p>}
         </div>
       ) : (
         sorted.map(c => {
@@ -8094,7 +8784,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
   // PIN gate for credit / analytics / customers: the unlock applies to ONE tab
   // and is dropped the moment the owner switches to any other tab.
   const [unlockedTab, setUnlockedTab] = useState(null);
-  const PROTECTED_TABS = ["credit", "analytics", "customers"];
+  const PROTECTED_TABS = ["credit", "analytics", "customers", "loyalty"];
   const setTab = (id) => {
     if (id !== tab) { setUnlockedTab(null); setTabRaw(id); }
   };
@@ -8132,6 +8822,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
     { id: "feedback", label: "🗳️ Feedback" },
     { id: "contact",  label: "📞 Contact" + (unreadContactCount > 0 ? ` (${unreadContactCount})` : "") },
     { id: "promo",    label: "🎟️ Promo" },
+    { id: "loyalty",  label: "🎁 Loyalty" },
     { id: "notify",   label: "🔔 Notify" },
   ];
   return (
@@ -8246,6 +8937,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
         {tab === "credit"    && sensitiveUnlocked && <CreditLedger credit={credit} todayOrders={todayOrders} ordersHistory={ordersHistory} onAddCredit={onAddCredit} onDeleteEntry={onDeleteCreditEntry} onResetCustomer={onResetCreditCustomer} onDeleteCustomer={onDeleteCreditCustomer} onReconcile={onReconcileCredit} />}
         {tab === "analytics" && sensitiveUnlocked && <AnalyticsPanel todayOrders={todayOrders} ordersHistory={ordersHistory} customers={customers} onResetAllData={onResetAllData} onOpenCustomer={(id) => { setOpenCustomerId(id); setTab("customers"); }} />}
         {tab === "customers" && sensitiveUnlocked && <CustomersSection supabase={supabase} C={C} openCustomerId={openCustomerId} onOpened={() => setOpenCustomerId(null)} />}
+        {tab === "loyalty"   && sensitiveUnlocked && <LoyaltyCenter supabase={supabase} C={C} />}
         {tab === "feedback"  && <FeedbackPanel poll={poll} pollResponses={pollResponses} onSavePoll={onSavePoll} onTogglePoll={onTogglePoll} onClearResponses={onClearPollResponses} />}
         {tab === "promo"     && <PromoCenter promoCodes={promoCodes} referralConfig={referralConfig} onSavePromoCodes={onSavePromoCodes} onSaveReferralConfig={onSaveReferralConfig} todayOrders={todayOrders} ordersHistory={ordersHistory} />}
         {tab === "notify"    && <NotifyCenter />}
@@ -8271,13 +8963,17 @@ function OwnerLogin({ onSuccess }) {
   const handleLogin = async () => {
     setChecking(true);
     setError("");
-    const { error: authError } = await supabase.auth.signInWithPassword({
+    const { data, error: authError } = await supabase.auth.signInWithPassword({
       email: username.trim(),
       password,
     });
     setChecking(false);
-    if (!authError) {
+    if (!authError && isStaffSession(data?.session)) {
       onSuccess();
+    } else if (!authError) {
+      // Valid login, but not an owner/staff account (e.g. a customer).
+      await supabase.auth.signOut();
+      setError("This account doesn't have owner access.");
     } else {
       setError("Incorrect email or password.");
       setShaking(true);
@@ -8446,7 +9142,7 @@ export default function App() {
       setOwnerAuthChecked(true);
     });
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
-      setOwnerAuthed(!!session);
+      setOwnerAuthed(isStaffSession(session));
     });
     return () => listener?.subscription?.unsubscribe();
   }, []);
@@ -8559,17 +9255,13 @@ export default function App() {
       setTodayOrders(td || []);
       setOrdersHistory(hist || []);
 
-      if (lastDate !== today) {
-        // Day has changed. Drop settled (zero-balance) credit customers.
-        const storedCredit = cred || [];
-        const getBalance = (entries) => entries.reduce((s, e) => e.type === "debit" ? s + e.amount : s - e.amount, 0);
-        const rolledCredit = storedCredit.filter(c => getBalance(c.entries) !== 0);
-        setCredit(rolledCredit);
-        const droppedPhones = storedCredit.map(c => c.phone).filter(p => !rolledCredit.some(c => c.phone === p));
-        await Promise.all([
-          ...droppedPhones.map(p => deleteCreditForPhone(p)),
-          save(KEYS.lastDate, today),
-        ]);
+      // Only the owner's session can write app_data / credit_ledger, so only it
+      // runs the daily rollover (a customer device would just hit RLS errors).
+      // Settled (zero-balance) ledgers are no longer deleted here: customers see
+      // their full history in My Homely, and the owner Credit tab hides
+      // settled customers from its list instead.
+      if (lastDate !== today && await getOwnerSession()) {
+        await save(KEYS.lastDate, today);
       }
 
       setLoaded(true);
@@ -8979,7 +9671,7 @@ export default function App() {
     let failure = null;
     let failureDetail = "";
     try {
-      const { error } = await supabase.rpc("place_order", { p_order: order });
+      const { data: placed, error } = await supabase.rpc("place_order", { p_order: order });
       if (error) {
         console.error("[place_order RPC] failed:", error);
         const m = error.message || "";
@@ -8991,6 +9683,11 @@ export default function App() {
       } else {
         const { data: row, error: fetchErr } = await supabase.from("orders").select("*").eq("id", order.id).maybeSingle();
         if (!fetchErr && row) authoritativeOrder = rowToOrder(row);
+        // Customers can't read the orders table, so fall back to the amounts
+        // place_order charged (points / promo may differ from the estimate).
+        else if (placed && placed.total !== undefined) {
+          authoritativeOrder = { ...order, total: Number(placed.total), discount: Number(placed.discount) || 0, originalTotal: Number(placed.originalTotal) || order.originalTotal };
+        }
       }
     } catch (err) {
       console.error("[place_order RPC] threw:", err);
@@ -9024,7 +9721,7 @@ export default function App() {
       // customers table write already happened inside the place_order RPC above
       return next;
     });
-    return { ok: true };
+    return { ok: true, order: finalOrder };
   }, [todayOrders, catchUpSync]);
 
   const handleAdvanceOrder = useCallback(async (orderId, nextStatus) => {
