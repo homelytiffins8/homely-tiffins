@@ -434,7 +434,7 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
     const benefits = [
       ["receipt", "Your regular, one tap away", "Order the meal you always get again in one tap."],
       ["heart", "Favourites, worked out for you", "Your top sabjis and sides, from what you order."],
-      ["gift", "Homely Points and free meals", "Earn on every delivered order, spend at checkout."],
+      ["gift", "Homely Points and free meals", "Earn on every order you place signed in, spend at checkout."],
     ];
     return (
       <Shell onBack={onClose} backLabel={backLabel} wide>
