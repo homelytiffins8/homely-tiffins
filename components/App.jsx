@@ -1532,11 +1532,11 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         {!account && onSignIn && guestLoyaltyOn && (
           <div style={{ marginTop: 14, padding: "12px 14px", background: "#F7F0FA", border: "1px solid #E1BEE7", borderRadius: 10 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#6A1B9A", marginBottom: 6 }}>🎁 Your rewards</div>
-            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>Have Homely Points? Sign in to use them on this order.</div>
+            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>Sign in to earn Homely Points on this order. Orders placed without signing in don't earn points.</div>
             <button type="button" onClick={onSignIn} style={{ marginTop: 8, border: "none", borderRadius: 8, padding: "7px 16px", background: C.saffron, color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>
               Sign in
             </button>
-            <div style={{ fontSize: 11, color: C.inkLight, marginTop: 8 }}>New to Homely? Sign in and this order starts earning points.</div>
+            <div style={{ fontSize: 11, color: C.inkLight, marginTop: 8 }}>Already have points? Sign in to use them on this order too.</div>
           </div>
         )}
 

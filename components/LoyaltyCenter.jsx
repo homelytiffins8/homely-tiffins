@@ -133,6 +133,10 @@ export function LoyaltyCenter({ supabase, C = DEFAULT_C }) {
           </div>
         )}
 
+        <div style={{ background: C.cream, border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px", fontSize: 12, color: C.inkMid, marginBottom: 12 }}>
+          Only orders placed while the customer is signed in to My Homely earn points and count toward milestone rewards. Guest orders still go through as normal.
+        </div>
+
         <div style={{ fontSize: 13, fontWeight: 800, color: C.ink, margin: "6px 0 8px" }}>1. Points on every order</div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
           {[["per_order", "Per order"], ["per_amount", "Per ₹ spent"], ["off", "No points per order"]].map(([k, l]) => (
