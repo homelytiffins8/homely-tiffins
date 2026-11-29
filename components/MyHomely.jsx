@@ -241,8 +241,11 @@ const inputStyle = {
 // wide (laptop): one card — logo and what My Homely offers on the left, the form on the right.
 // onHold(true) fires just before the OTP is verified: the session appears during verifyOtp, and a
 // parent that swaps the login out for the dashboard on sign-in must keep it up for the password step.
+// Number first: the customer types only their mobile number; login_method() then decides whether
+// they get a password box (they've set one) or an SMS code straight away (new, or never set one).
 export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel = "← Menu", wide = false }) {
-  const [step, setStep] = useState("phone"); // phone | otp | password
+  const [step, setStep] = useState("phone"); // phone | login | otp | password
+  const [isNew, setIsNew] = useState(true); // OTP step: new customer (true) vs forgot password (false)
   const [phoneInput, setPhoneInput] = useState("");
   const [password, setPassword] = useState("");
   const [showPass, setShowPass] = useState(false);
@@ -265,30 +268,43 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
 
   const loginWithPassword = async () => {
     setError(""); setInfo("");
-    if (!phone) { setError("Enter your 10-digit mobile number."); return; }
-    if (!password) { setError("Enter your password, or tap \"Get OTP\" below."); return; }
+    if (!password) { setError("Enter your password, or get a code on SMS below."); return; }
     setBusy(true);
     const { error: err } = await supabase.auth.signInWithPassword({ phone: e164, password });
     setBusy(false);
     if (err) {
       setError(/invalid login/i.test(err.message)
-        ? "That password doesn't match. New here or forgot it? Use \"Get OTP\" below."
+        ? "That password doesn't match. Try again, or get a code on SMS below."
         : err.message);
       return;
     }
     onSignedIn();
   };
 
-  const sendOtp = async () => {
+  const sendOtp = async (forNew = isNew) => {
     setError(""); setInfo("");
     if (!phone) { setError("Enter your 10-digit mobile number."); return; }
     setBusy(true);
     const { error: err } = await supabase.auth.signInWithOtp({ phone: e164 });
     setBusy(false);
-    if (err) { setError(/rate|seconds/i.test(err.message) ? "Please wait a moment before requesting another OTP." : err.message); return; }
-    setOtp(""); setStep("otp"); setResendIn(30);
+    if (err) { setError(/rate|seconds/i.test(err.message) ? "Please wait a moment before requesting another code." : err.message); return; }
+    setIsNew(forNew); setOtp(""); setStep("otp"); setResendIn(30);
     setInfo(`We've sent a 6-digit code to +91 ${phone}.`);
   };
+
+  // Step 1: number only. Customers who've set a password get the password box; everyone else an SMS code.
+  const continueWithNumber = async () => {
+    setError(""); setInfo("");
+    if (!phone) { setError("Enter your 10-digit mobile number."); return; }
+    setBusy(true);
+    let method = "otp";
+    try { method = await callRpc(supabase, "login_method", { p_phone: phone }); } catch { method = "unknown"; }
+    setBusy(false);
+    if (method === "password" || method === "unknown") { setPassword(""); setStep("login"); return; }
+    await sendOtp(true);
+  };
+
+  const changeNumber = () => { setStep("phone"); setError(""); setInfo(""); setPassword(""); setOtp(""); };
 
   const verifyOtp = async () => {
     setError("");
@@ -307,10 +323,18 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
     if (newPass !== newPass2) { setError("The two passwords don't match."); return; }
     setBusy(true);
     const { error: err } = await supabase.auth.updateUser({ password: newPass });
+    if (!err) { try { await callRpc(supabase, "mark_password_set"); } catch { /* next login falls back to an SMS code */ } }
     setBusy(false);
     if (err) { setError(err.message); return; }
     onSignedIn();
   };
+
+  const numberLine = (
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: HC.peach, borderRadius: 10, padding: "9px 12px", marginBottom: 14, fontSize: 14 }}>
+      <span style={{ fontWeight: 800 }}>+91 {phone}</span>
+      <LinkBtn onClick={changeNumber}>Change</LinkBtn>
+    </div>
+  );
 
   const form = (
       <>
@@ -319,44 +343,55 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
 
         {step === "phone" && (
           <>
+            <div style={{ fontSize: 13.5, color: HC.brownMid, marginBottom: 12 }}>New here or coming back? Just enter your mobile number.</div>
             <Field label="Mobile number">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ ...inputStyle, width: "auto", background: HC.peach, fontWeight: 800 }}>+91</span>
-                <input style={inputStyle} type="tel" inputMode="numeric" autoComplete="tel-national" placeholder="10-digit mobile number"
-                  value={phoneInput} onChange={e => { setPhoneInput(e.target.value); setError(""); }} />
+                <input style={inputStyle} type="tel" name="mobile" inputMode="numeric" autoComplete="tel-national" maxLength={14}
+                  placeholder="10-digit mobile number" autoFocus
+                  value={phoneInput} onChange={e => { setPhoneInput(e.target.value.replace(/[^\d+ ]/g, "")); setError(""); }}
+                  onKeyDown={e => { if (e.key === "Enter" && !busy) continueWithNumber(); }} />
               </div>
             </Field>
+            <PrimaryBtn onClick={continueWithNumber} disabled={busy}>{busy ? "Please wait…" : "Continue"}</PrimaryBtn>
+          </>
+        )}
+
+        {step === "login" && (
+          <>
+            {numberLine}
+            {/* Hidden username so password managers file the password under the phone number, not an email */}
+            <input type="text" name="username" autoComplete="username" value={e164} readOnly hidden />
             <Field label="Password">
               <div style={{ position: "relative" }}>
                 <input style={{ ...inputStyle, paddingRight: 60 }} type={showPass ? "text" : "password"} autoComplete="current-password"
-                  placeholder="Your password" value={password}
+                  placeholder="Your password" value={password} autoFocus
                   onChange={e => { setPassword(e.target.value); setError(""); }}
                   onKeyDown={e => { if (e.key === "Enter" && !busy) loginWithPassword(); }} />
                 <button onClick={() => setShowPass(s => !s)} style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", border: "none", background: "none", color: HC.brownMid, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>{showPass ? "Hide" : "Show"}</button>
               </div>
             </Field>
             <PrimaryBtn onClick={loginWithPassword} disabled={busy}>{busy ? "Please wait…" : "Log in"}</PrimaryBtn>
-            <div style={{ textAlign: "center", marginTop: 16, paddingTop: 14, borderTop: `1px dashed ${HC.dash}` }}>
-              <div style={{ fontSize: 13, color: HC.brownMid, marginBottom: 8 }}>New to My Homely, or forgot your password?</div>
-              <SmallBtn tone="plain" onClick={sendOtp} disabled={busy}>Get OTP on SMS</SmallBtn>
+            <div style={{ textAlign: "center", marginTop: 14 }}>
+              <SmallBtn tone="plain" onClick={() => sendOtp(false)} disabled={busy}>Forgot password? Get a code on SMS</SmallBtn>
             </div>
           </>
         )}
 
         {step === "otp" && (
           <>
-            <Field label="6-digit code">
+            {numberLine}
+            <Field label="6-digit code from SMS">
               <input style={{ ...inputStyle, letterSpacing: 6, fontSize: 20, textAlign: "center", fontWeight: 800 }} type="tel" inputMode="numeric"
                 autoComplete="one-time-code" maxLength={6} placeholder="••••••" value={otp}
                 onChange={e => { setOtp(e.target.value.replace(/\D/g, "").slice(0, 6)); setError(""); }}
                 onKeyDown={e => { if (e.key === "Enter" && !busy) verifyOtp(); }} />
             </Field>
-            <PrimaryBtn onClick={verifyOtp} disabled={busy}>{busy ? "Checking…" : "Verify"}</PrimaryBtn>
-            <div style={{ display: "flex", justifyContent: "space-between", marginTop: 14, fontSize: 13 }}>
-              <LinkBtn onClick={() => { setStep("phone"); setError(""); setInfo(""); }}>← Change number</LinkBtn>
+            <PrimaryBtn onClick={verifyOtp} disabled={busy}>{busy ? "Checking…" : "Verify and continue"}</PrimaryBtn>
+            <div style={{ textAlign: "center", marginTop: 14, fontSize: 13 }}>
               {resendIn > 0
-                ? <span style={{ color: HC.brownSoft }}>Resend in {resendIn}s</span>
-                : <LinkBtn onClick={sendOtp}>Resend code</LinkBtn>}
+                ? <span style={{ color: HC.brownSoft }}>Didn't get it? Resend in {resendIn}s</span>
+                : <LinkBtn onClick={() => sendOtp()}>Resend code</LinkBtn>}
             </div>
           </>
         )}
@@ -364,7 +399,10 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
         {step === "password" && (
           <>
             <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 4 }}>Phone verified ✓</div>
-            <div style={{ fontSize: 13, color: HC.brownMid, marginBottom: 14 }}>Set a password so next time you can log in instantly with just your number.</div>
+            <div style={{ fontSize: 13, color: HC.brownMid, marginBottom: 14 }}>
+              {isNew ? "Last step: set a password so next time you can log in with just your number and password." : "Set a new password for next time."}
+            </div>
+            <input type="text" name="username" autoComplete="username" value={e164} readOnly hidden />
             <Field label="New password" hint="At least 6 characters">
               <input style={inputStyle} type="password" autoComplete="new-password" value={newPass} onChange={e => { setNewPass(e.target.value); setError(""); }} />
             </Field>
@@ -386,6 +424,11 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
       Use the same number you order with — your past orders show up automatically.
     </div>
   );
+
+  const stepTitle = step === "login" ? "Welcome back"
+    : step === "otp" ? (isNew ? "Welcome to My Homely" : "Reset your password")
+    : step === "password" ? (isNew ? "Set a password" : "New password")
+    : "Log in or sign up";
 
   if (wide) {
     const benefits = [
@@ -416,7 +459,7 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
           </div>
           <div style={{ padding: "44px 44px 36px", display: "flex", flexDirection: "column", justifyContent: "center" }}>
             <h2 style={{ fontFamily: SERIF, fontSize: 26, fontWeight: 800, margin: "0 0 16px" }}>
-              {step === "otp" ? "Enter the code" : step === "password" ? "Set a password" : "Log in"}
+              {stepTitle}
             </h2>
             <div style={{ marginBottom: 18 }}>{form}</div>
             {finePrint}
@@ -434,7 +477,10 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
         <div style={{ fontSize: 13, color: HC.brownMid }}>Your orders, favourites and rewards in one place</div>
       </div>
 
-      <Card style={{ padding: 20 }}>{form}</Card>
+      <Card style={{ padding: 20 }}>
+        <div style={{ fontFamily: SERIF, fontSize: 19, fontWeight: 800, marginBottom: 10 }}>{stepTitle}</div>
+        {form}
+      </Card>
       {finePrint}
     </Shell>
   );
