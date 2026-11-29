@@ -1082,7 +1082,7 @@ function RewardsView({ rewards, onBack, onOrder, wide = false, backLabel, side }
   const howSteps = [
     {
       title: "Order and earn",
-      sub: <>{earnText ? `Get ${earnText}` : "Get points on your delivered orders"}.{loy.minOrder > 0 ? ` Orders of ${fmtINR(loy.minOrder)} or more count.` : ""}</>,
+      sub: <>{earnText ? `Get ${earnText}` : "Get points on your delivered orders"}.{loy.minOrder > 0 ? ` Orders of ${fmtINR(loy.minOrder)} or more count.` : ""} Stay signed in when you order — orders placed without signing in don't earn points.</>,
     },
     minRedeem > 0 && {
       title: `Collect ${minRedeem} points`,
