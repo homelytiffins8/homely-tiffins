@@ -18,6 +18,9 @@ const HC = {
   dash: "#E6C7A2", green: "#2E7D32", greenBg: "#E8F5E9", red: "#C0392B", redBg: "#FDEAEA",
 };
 const SERIF = "'Playfair Display', Georgia, serif";
+// TEMP (29 Nov 2026): customer-facing credit ledger / "Amount due" hidden while the owner
+// brings every ledger up to date. Set back to true to show it again.
+const SHOW_CREDIT_LEDGER = false;
 
 const STATUS_LABEL = {
   pending: "Placed", preparing: "Preparing", ready: "Ready", dispatched: "On the way",
@@ -222,7 +225,7 @@ function SideNav({ account, current, go, onOpenPrefs, onLogout }) {
       {item("orders", "receipt", "My Orders", () => go("orders"))}
       {item("favourites", "heart", "Favourites", () => go("favourites"))}
       {item("rewards", "gift", "Rewards", () => go("rewards"))}
-      {item("ledger", "wallet", "Credit ledger", () => go("ledger"))}
+      {SHOW_CREDIT_LEDGER && item("ledger", "wallet", "Credit ledger", () => go("ledger"))}
       {item("profile", "user", "Profile & address", () => go("profile"), true)}
       {onOpenPrefs && item("prefs", "utensils", "Food preferences", onOpenPrefs)}
       {item("logout", "logout", "Log out", onLogout)}
@@ -500,7 +503,7 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
   const load = useCallback(async () => {
     setLoadErr("");
     try {
-      const [f, l] = await Promise.all([callRpc(supabase, "my_favourites"), callRpc(supabase, "my_ledger")]);
+      const [f, l] = await Promise.all([callRpc(supabase, "my_favourites"), SHOW_CREDIT_LEDGER ? callRpc(supabase, "my_ledger") : null]);
       setFav(f); setLedger(l);
     } catch (e) { setLoadErr(errText(e)); }
     account.refresh();
@@ -523,7 +526,7 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
   if (view === "orders") return <OrdersView supabase={supabase} canOrder={canOrder} onOrderAgain={onOrderAgain} onBack={back} onRegularChanged={load} regularId={p.regularOrderId} {...sub("orders")} />;
   if (view === "favourites") return <FavouritesView fav={fav} canOrder={canOrder} onOrderAgain={onOrderAgain} onBack={back} {...sub("favourites")} />;
   if (view === "rewards") return <RewardsView rewards={account.rewards} onBack={back} onOrder={canOrder ? onClose : null} {...sub("rewards")} />;
-  if (view === "ledger") return <LedgerView ledger={ledger} onBack={back} {...sub("ledger")} />;
+  if (view === "ledger" && SHOW_CREDIT_LEDGER) return <LedgerView ledger={ledger} onBack={back} {...sub("ledger")} />;
 
   const regular = fav?.regular;
   const loy = account.rewards?.loyalty;
@@ -652,8 +655,7 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
               <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16 }}>
                 {ordersTile}
                 {favouritesTile}
-                {rewardsRow}
-                {creditRow}
+                {SHOW_CREDIT_LEDGER ? <>{rewardsRow}{creditRow}</> : <div style={{ gridColumn: "1 / -1" }}>{rewardsRow}</div>}
               </div>
             </div>
           </div>
@@ -689,7 +691,7 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
             {rewardsRow}
 
             {/* 6 · Credit */}
-            {creditRow}
+            {SHOW_CREDIT_LEDGER && creditRow}
 
             {/* 7 · Account */}
             <h2 style={{ fontFamily: SERIF, fontSize: 26, fontWeight: 800, color: HC.brown, margin: "22px 2px 12px" }}>Your account</h2>
