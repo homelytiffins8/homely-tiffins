@@ -45,12 +45,13 @@ async function subscribeToPush(phone) {
       });
     }
     const json = subscription.toJSON();
-    const { error } = await supabase.from("push_subscriptions").upsert({
-      endpoint: json.endpoint,
-      keys: json.keys,
-      phone,
-      updated_at: new Date().toISOString(),
-    }, { onConflict: "endpoint" });
+    // push_subscriptions isn't readable/writable by the public — this RPC
+    // upserts one row by endpoint and nothing else.
+    const { error } = await supabase.rpc("save_push_subscription", {
+      p_endpoint: json.endpoint,
+      p_keys: json.keys,
+      p_phone: phone,
+    });
     if (error) return { ok: false, reason: error.message };
     return { ok: true };
   } catch (err) {
@@ -59,15 +60,18 @@ async function subscribeToPush(phone) {
 }
 
 // Fire-and-forget push for a single order-status change. Called from the
-// owner's browser session (which is what triggers status changes), hitting
-// our own API route same-origin — no secret needed since this targets one
-// specific phone rather than a broadcast.
+// owner's browser session (which is what triggers status changes). The route
+// only sends for a staff session, so the owner's access token goes along.
 function sendOrderStatusPush(phone, title, body) {
   if (!phone) return;
-  fetch("/api/send-push", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ phone, title, body }),
+  supabase.auth.getSession().then(({ data }) => {
+    const token = data?.session?.access_token;
+    if (!token) return;
+    return fetch("/api/send-push", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ phone, title, body }),
+    });
   }).catch(() => {
     // Non-fatal — the order status itself already saved; a missed push
     // notification shouldn't surface as an error to the owner.
@@ -547,10 +551,27 @@ async function loadTodayOrderStatuses(today) {
 // nothing for them. This RPC (SECURITY DEFINER, granted to anon) returns
 // only the rows matching a given phone number, which is what the customer
 // tracking UI and the "rate your last order" prompt actually need.
+// The RPC only returns orders to the signed-in owner of that number, or the
+// orders this device placed itself (their ids are remembered here).
+const MY_ORDER_IDS_KEY = "htMyOrderIds";
+function getMyOrderIds() {
+  try {
+    const ids = JSON.parse(window.localStorage.getItem(MY_ORDER_IDS_KEY) || "[]");
+    return Array.isArray(ids) ? ids.filter(x => typeof x === "string").slice(-50) : [];
+  } catch { return []; }
+}
+function rememberMyOrderId(id) {
+  if (!id) return;
+  try {
+    const ids = getMyOrderIds().filter(x => x !== id);
+    ids.push(id);
+    window.localStorage.setItem(MY_ORDER_IDS_KEY, JSON.stringify(ids.slice(-50)));
+  } catch { /* storage blocked */ }
+}
 async function loadOrdersByPhoneFromTable(phone) {
   if (!phone) return [];
   try {
-    const { data, error } = await supabase.rpc("get_orders_by_phone", { p_phone: phone });
+    const { data, error } = await supabase.rpc("get_orders_by_phone", { p_phone: phone, p_order_ids: getMyOrderIds() });
     if (error) { notifyStorageError("load", "orders(by phone)", error); return null; }
     return (data || []).map(rowToOrder);
   } catch (err) { notifyStorageError("load", "orders(by phone)", err); return null; }
@@ -2389,6 +2410,9 @@ function InvalidPhoneModal({ onClose }) {
             We couldn't find any order placed <strong>today</strong> with this number.<br />
             Orders from previous days are not shown here.
           </p>
+          <p style={{ fontSize: 13, color: C.inkMid, lineHeight: 1.6, marginTop: 10 }}>
+            Ordered from another phone? Sign in to <strong>My Homely</strong> with this number to see your orders.
+          </p>
         </div>
         <button className="ht-btn btn-primary btn-full" onClick={onClose}>Got it</button>
       </div>
@@ -3552,6 +3576,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     setPlanCartMeta({});
     setSpecialInstructions("");
     setPrefPromptOrderId(order.id);
+    rememberMyOrderId(order.id); // lets this device track the order without signing in
     // Remember this customer's phone on the device so we can prompt them for
     // a rating on their next visit. Silently ignored if storage isn't available.
     try {

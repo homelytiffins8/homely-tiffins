@@ -79,16 +79,22 @@ export async function POST(request) {
     return Response.json({ ok: false, error: "title and body are required" }, { status: 400 });
   }
 
-  // Broadcasts (target: all/today) are owner-only. The owner dashboard sends
-  // its real Supabase Auth access token (the same session used to log in as
-  // owner) — verify it server-side rather than trusting a client-supplied flag.
-  if (target) {
-    const authHeader = request.headers.get("authorization") || "";
-    const token = authHeader.replace(/^Bearer\s+/i, "");
-    const { data: userData, error: authErr } = await authClient.auth.getUser(token);
-    if (authErr || !userData?.user) {
-      return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-    }
+  // Every push (single customer or broadcast) is owner-only. The owner
+  // dashboard sends its real Supabase Auth access token — verify it
+  // server-side rather than trusting the caller. Without this, anyone could
+  // send a Homely-branded notification to any customer.
+  const authHeader = request.headers.get("authorization") || "";
+  const token = authHeader.replace(/^Bearer\s+/i, "");
+  if (!token) return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+  const { data: userData, error: authErr } = await authClient.auth.getUser(token);
+  // Customers can sign in too — only the staff role may send.
+  if (authErr || userData?.user?.app_metadata?.role !== "staff") {
+    return Response.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+  }
+
+  // Tapping a notification may only open a page on this site.
+  if (url !== undefined && url !== null && !(typeof url === "string" && /^\/(?!\/)/.test(url))) {
+    return Response.json({ ok: false, error: "url must be a path on this site" }, { status: 400 });
   }
 
   let query = supabase.from("push_subscriptions").select("*");
