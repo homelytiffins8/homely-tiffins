@@ -2932,8 +2932,11 @@ const HomeStyle = () => (
 // ─────────────────────────────────────────────
 const REWARDS_ALT = "Introducing Homely Reward Points for all. Get reward points on every purchase. Coming soon, this month.";
 const REWARDS_RATIO = 720 / 1004;
+// Launch version ("Now live", "Start earning today"), shown while loyalty is on;
+// its button opens My Homely.
+const REWARDS_LIVE_ALT = "Now live: Homely Reward Points for all. Get reward points on every purchase. Start earning today.";
 
-function RewardsPopup({ onClose }) {
+function RewardsPopup({ onClose, live = false, onOpen }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -2946,10 +2949,10 @@ function RewardsPopup({ onClose }) {
       style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
       {/* Width also capped by screen height so the whole card always fits */}
       <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
-        <img src="/rewards-popup.jpg" alt={REWARDS_ALT} width={720} height={1004}
+        <img src={live ? "/rewards-popup-live.jpg" : "/rewards-popup.jpg"} alt={live ? REWARDS_LIVE_ALT : REWARDS_ALT} width={720} height={1004}
           style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
         <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
-        <button type="button" aria-label="Got it" onClick={onClose} style={{ ...hit, left: "5%", right: "5%", top: "87%", height: "8%" }} />
+        <button type="button" aria-label={live ? "Start earning: open My Homely" : "Got it"} onClick={live && onOpen ? onOpen : onClose} style={{ ...hit, left: "5%", right: "5%", top: "87%", height: "8%" }} />
       </div>
     </div>
   );
@@ -3300,6 +3303,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const [acqState, setAcqState] = useState("closed");
   // Reward Points teaser: holds the just-placed order id; opens after the pop-ups above are done.
   const [rewardsOrderId, setRewardsOrderId] = useState(null);
+  // Reward Points artwork: launch version while loyalty is on, "coming soon" otherwise.
+  const [rewardsLive, setRewardsLive] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    supabase.rpc("loyalty_enabled").then(({ data, error }) => { if (alive && !error) setRewardsLive(data === true); });
+    return () => { alive = false; };
+  }, []);
 
   // Read remembered phone on mount (no-op if browser storage isn't available)
   useEffect(() => {
@@ -3836,7 +3846,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
         {/* Reward Points teaser — after every order, once the other pop-ups are closed */}
         {rewardsOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
-          <RewardsPopup onClose={() => setRewardsOrderId(null)} />
+          <RewardsPopup live={rewardsLive} onClose={() => setRewardsOrderId(null)}
+            onOpen={() => { setRewardsOrderId(null); setStep("homely"); }} />
         )}
       </div>
     );
@@ -4736,12 +4747,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 28 } : undefined}>
       <div style={isDesktop ? { order: 1 } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
         <img
-          src="/rewards-banner.jpg"
-          alt={REWARDS_ALT}
+          src={rewardsLive ? "/rewards-banner-live.jpg" : "/rewards-banner.jpg"}
+          alt={rewardsLive ? REWARDS_LIVE_ALT : REWARDS_ALT}
           width={720}
           height={1004}
           loading="lazy"
-          style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }}
+          {...(rewardsLive ? { role: "button", tabIndex: 0, onClick: () => setStep("homely"), onKeyDown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setStep("homely"); } } } : {})}
+          style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)", cursor: rewardsLive ? "pointer" : "default" }}
         />
       </div>
 
