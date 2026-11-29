@@ -502,6 +502,23 @@ async function writeOrders(orders) {
   }
 }
 
+// Supabase returns at most 1,000 rows per request, silently. Any read that can
+// grow past that must page through with .range(). `makeQuery` builds a fresh,
+// fully-ordered query (include a unique column such as id in the order, so
+// pages never overlap or skip rows).
+const SUPABASE_PAGE = 1000;
+async function selectAllRows(makeQuery, maxRows = 50000) {
+  const all = [];
+  for (let from = 0; from < maxRows; from += SUPABASE_PAGE) {
+    const to = Math.min(from + SUPABASE_PAGE, maxRows) - 1;
+    const { data, error } = await makeQuery().range(from, to);
+    if (error) return { data: null, error };
+    all.push(...(data || []));
+    if (!data || data.length < to - from + 1) break;
+  }
+  return { data: all, error: null };
+}
+
 // ─────────────────────────────────────────────
 // ORDERS: read from the `orders` table
 // ─────────────────────────────────────────────
@@ -514,9 +531,11 @@ async function loadTodayOrdersFromTable(today) {
 }
 async function loadHistoryOrdersFromTable(excludeDate) {
   try {
-    let q = supabase.from("orders").select("*").order("created_at", { ascending: false }).limit(5000);
-    if (excludeDate) q = q.neq("date", excludeDate);
-    const { data, error } = await q;
+    const { data, error } = await selectAllRows(() => {
+      let q = supabase.from("orders").select("*").order("created_at", { ascending: false }).order("id", { ascending: true });
+      if (excludeDate) q = q.neq("date", excludeDate);
+      return q;
+    }, 5000);
     if (error) { notifyStorageError("load", "orders(history)", error); return null; }
     return (data || []).map(rowToOrder);
   } catch (err) { notifyStorageError("load", "orders(history)", err); return null; }
@@ -647,7 +666,7 @@ function rowToCustomer(row) {
 }
 async function loadCustomersFromTable() {
   try {
-    const { data, error } = await supabase.from("customers").select("*");
+    const { data, error } = await selectAllRows(() => supabase.from("customers").select("*").order("phone", { ascending: true }));
     if (error) { notifyStorageError("load", "customers", error); return null; }
     return (data || []).map(rowToCustomer);
   } catch (err) { notifyStorageError("load", "customers", err); return null; }
@@ -813,8 +832,10 @@ async function replaceAllCreditEntries(phone, entries) {
 async function loadCreditFromTable() {
   try {
     const [{ data: rows, error: e1 }, { data: custRows, error: e2 }] = await Promise.all([
-      supabase.from("credit_ledger").select("*").order("created_at", { ascending: true }),
-      supabase.from("customers").select("phone, name, tower, flat"),
+      // Paged: a single request stops at 1,000 rows, which hid every entry
+      // after the 1,000th (27 Nov 2026 onwards) and skewed the totals.
+      selectAllRows(() => supabase.from("credit_ledger").select("*").order("created_at", { ascending: true }).order("id", { ascending: true })),
+      selectAllRows(() => supabase.from("customers").select("phone, name, tower, flat").order("phone", { ascending: true })),
     ]);
     if (e1) { notifyStorageError("load", "credit_ledger", e1); return null; }
     if (e2) { notifyStorageError("load", "credit_ledger(customers)", e2); }
