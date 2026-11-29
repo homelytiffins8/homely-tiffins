@@ -48,7 +48,12 @@ self.addEventListener("push", (event) => {
 // opens a new one at the target URL.
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const targetUrl = event.notification.data?.url || "/";
+  // Only ever open a page on this site, whatever the push payload says.
+  let targetUrl = "/";
+  try {
+    const u = new URL(event.notification.data?.url || "/", self.location.origin);
+    if (u.origin === self.location.origin) targetUrl = u.href;
+  } catch { /* bad url — fall back to home */ }
   event.waitUntil(
     clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
