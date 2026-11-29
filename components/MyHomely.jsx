@@ -898,6 +898,30 @@ function OrderSummary({ o }) {
   );
 }
 
+// One line per order in My Orders saying what it earned in Homely Points.
+// `p` comes from the server (cx.order_points_status); null = show nothing.
+function PointsLine({ p }) {
+  if (!p || !p.state) return null;
+  const look = {
+    earned:    { bg: HC.greenBg, fg: HC.green, text: <>+{p.points} Homely Points earned</> },
+    soon:      { bg: "#FFF1E3", fg: HC.orangeDeep, text: <>{p.points} Homely Points when delivered</> },
+    guest:     { bg: "#F4EEE5", fg: HC.brownMid, grey: true, text: <>No points <span style={{ fontWeight: 600 }}>· placed without signing in</span></> },
+    below_min: { bg: "#F4EEE5", fg: HC.brownMid, grey: true, text: <>No points <span style={{ fontWeight: 600 }}>· orders under {fmtINR(p.minOrder)} don't earn points</span></> },
+  }[p.state];
+  if (!look) return null;
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 7, marginTop: 8, padding: "7px 10px", borderRadius: 10,
+      background: look.bg, color: look.fg, fontSize: 12, fontWeight: look.grey ? 700 : 800 }}>
+      <span aria-hidden="true" style={{ width: 16, height: 16, borderRadius: "50%", flex: "none",
+        background: "radial-gradient(circle at 35% 35%, #FFE08A, #E5A50A)", border: "1px solid #C98A06",
+        display: "inline-flex", alignItems: "center", justifyContent: "center",
+        fontFamily: SERIF, fontWeight: 900, fontSize: 9, color: "#8A5A00",
+        filter: look.grey ? "grayscale(1)" : "none", opacity: look.grey ? 0.55 : 1 }}>H</span>
+      <span>{look.text}</span>
+    </div>
+  );
+}
+
 function OrdersView({ supabase, canOrder, onOrderAgain, onBack, onRegularChanged, regularId, wide = false, backLabel, side }) {
   const [orders, setOrders] = useState(null);
   const [error, setError] = useState("");
@@ -941,7 +965,9 @@ function OrdersView({ supabase, canOrder, onOrderAgain, onBack, onRegularChanged
             </div>
             <Pill tone={o.status === "delivered" ? "green" : o.status === "rejected" ? "red" : "orange"}>{STATUS_LABEL[o.status] || o.status}</Pill>
           </div>
-          {wide ? <div style={{ flex: 1, marginBottom: 8 }}><OrderSummary o={o} /></div> : <OrderSummary o={o} />}
+          {wide
+            ? <div style={{ flex: 1, marginBottom: 8 }}><OrderSummary o={o} /><PointsLine p={o.points} /></div>
+            : <><OrderSummary o={o} /><PointsLine p={o.points} /></>}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderTop: `1px dashed ${HC.dash}`, marginTop: wide ? 0 : 8, paddingTop: 10, gap: 8 }}>
             <div style={{ fontWeight: 800, fontSize: 16, color: HC.orangeDeep }}>{fmtINR(o.total)}</div>
             <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
