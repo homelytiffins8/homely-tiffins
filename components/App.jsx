@@ -1280,6 +1280,56 @@ const GlobalStyle = () => (
 );
 
 // ─────────────────────────────────────────────
+// HOMELY POINTS — minimum order to earn
+// Orders under the owner's minimum (₹, before discounts) earn no points and
+// don't count toward milestones. loyalty_public_info() tells guests too, so
+// the cart bar, checkout and rewards art can say so. Fetched once per visit.
+// ─────────────────────────────────────────────
+let loyaltyInfoPromise = null;
+function useLoyaltyInfo() {
+  const [info, setInfo] = useState({ enabled: false, minOrder: 0 });
+  useEffect(() => {
+    let alive = true;
+    if (!loyaltyInfoPromise) {
+      loyaltyInfoPromise = supabase.rpc("loyalty_public_info").then(({ data, error }) => {
+        if (error || !data) { loyaltyInfoPromise = null; return null; }
+        return { enabled: data.enabled === true, minOrder: Math.max(0, Number(data.minOrder) || 0) };
+      });
+    }
+    loyaltyInfoPromise.then(v => { if (alive && v) setInfo(v); });
+    return () => { alive = false; };
+  }, []);
+  return info;
+}
+
+// "Add ₹40 more to earn Homely Points" with a progress bar, or a tick once the
+// cart reaches the minimum. Nothing while loyalty is off or has no minimum.
+// variant "bar" = the phone cart bar strip; "panel" = laptop Your order panel.
+function PointsNudge({ info, cartTotal, signedIn, variant = "panel" }) {
+  const min = info.minOrder;
+  if (!info.enabled || !(min > 0) || !(cartTotal > 0)) return null;
+  const short = Math.max(0, Math.ceil(min - cartTotal));
+  const bar = variant === "bar";
+  if (short === 0) {
+    return (
+      <div data-testid="points-nudge" style={{ fontSize: 12.5, fontWeight: 700, color: "#2E7D32", padding: bar ? "0 0 10px" : "8px 0 0" }}>
+        ✓ {signedIn ? "This order earns Homely Points" : "This order can earn Homely Points. Sign in at checkout."}
+      </div>
+    );
+  }
+  return (
+    <div data-testid="points-nudge" style={{ padding: bar ? "0 0 10px" : "8px 0 0" }}>
+      <div style={{ fontSize: 12.5, color: "#6A1B9A" }}>
+        Add <b>₹{short} more</b> to earn Homely Points
+      </div>
+      <div style={{ height: 5, background: "#EBD9F2", borderRadius: 3, overflow: "hidden", marginTop: 5 }}>
+        <div style={{ width: `${Math.min(100, Math.round(cartTotal / min * 100))}%`, height: "100%", background: "#8E44AD", borderRadius: 3 }} />
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
 // CUSTOMER DETAILS POPUP (bottom sheet)
 // ─────────────────────────────────────────────
 // `account` (signed-in My Homely customer): prefills the form, locks the
@@ -1300,13 +1350,11 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const [voucherId, setVoucherId] = useState("");
   const [usePoints, setUsePoints] = useState(false);
   // Signed out: only offer "Sign in to use your points" while loyalty is on.
-  const [guestLoyaltyOn, setGuestLoyaltyOn] = useState(false);
-  useEffect(() => {
-    if (account) return;
-    let alive = true;
-    supabase.rpc("loyalty_enabled").then(({ data, error }) => { if (alive && !error) setGuestLoyaltyOn(data === true); });
-    return () => { alive = false; };
-  }, [!!account]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Also gives the minimum order (₹, before discounts) that earns points.
+  const loyaltyInfo = useLoyaltyInfo();
+  const guestLoyaltyOn = loyaltyInfo.enabled;
+  const earnMin = loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0;
+  const earnShort = earnMin > 0 ? Math.max(0, Math.ceil(earnMin - cartTotal)) : 0;
   // Signed in from the rewards box mid-checkout: lock the verified phone and
   // fill only what the customer hasn't typed yet.
   useEffect(() => {
@@ -1384,6 +1432,21 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const belowMinRedeem = !!(loyalty?.enabled && pointValue > 0 && minRedeem > 0 && pointsBalance < minRedeem);
   const discount = codeDiscount + voucherDiscount + pointsDiscount;
   const finalTotal = Math.max(0, cartTotal - discount);
+  // Under the minimum that earns points: how far off, and a way back to the menu.
+  const earnLine = earnShort > 0 && (
+    <div data-testid="earn-short" style={{ padding: "6px 0 2px" }}>
+      <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>This order is ₹{cartTotal}. Add <b>₹{earnShort} more</b> to earn points.</div>
+      <div style={{ height: 7, background: "#FBE3D0", borderRadius: 4, overflow: "hidden", margin: "8px 0 4px" }}>
+        <div style={{ width: `${Math.min(100, Math.round(cartTotal / earnMin * 100))}%`, height: "100%", background: C.saffron, borderRadius: 4 }} />
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: C.inkMid }}>
+        <span>₹{cartTotal} / ₹{earnMin}</span><span>₹{earnShort} to go</span>
+      </div>
+      <button type="button" onClick={onClose} style={{ marginTop: 6, border: "none", background: "none", padding: 0, color: C.saffron, fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>
+        ← Add more items
+      </button>
+    </div>
+  );
 
   const validate = () => {
     const e = {};
@@ -1571,7 +1634,12 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         {!account && onSignIn && guestLoyaltyOn && (
           <div style={{ marginTop: 14, padding: "12px 14px", background: "#F7F0FA", border: "1px solid #E1BEE7", borderRadius: 10 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#6A1B9A", marginBottom: 6 }}>🎁 Your rewards</div>
-            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>Sign in to earn Homely Points on this order. Orders placed without signing in don't earn points.</div>
+            <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>
+              {earnMin > 0
+                ? <>Sign in to earn Homely Points on orders of <b>₹{earnMin} or more</b>. Orders placed without signing in don't earn points.</>
+                : "Sign in to earn Homely Points on this order. Orders placed without signing in don't earn points."}
+            </div>
+            {earnShort > 0 && earnLine}
             <button type="button" onClick={onSignIn} style={{ marginTop: 8, border: "none", borderRadius: 8, padding: "7px 16px", background: C.saffron, color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "inherit" }}>
               Sign in
             </button>
@@ -1579,9 +1647,19 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
           </div>
         )}
 
-        {account && (usableVouchers.length > 0 || canUsePoints || pointsHint || belowMinRedeem) && (
+        {account && (earnMin > 0 || usableVouchers.length > 0 || canUsePoints || pointsHint || belowMinRedeem) && (
           <div style={{ marginTop: 14, padding: "12px 14px", background: "#F7F0FA", border: "1px solid #E1BEE7", borderRadius: 10 }}>
             <div style={{ fontSize: 12, fontWeight: 800, color: "#6A1B9A", marginBottom: 6 }}>🎁 Your rewards</div>
+            {earnMin > 0 && (earnShort > 0
+              ? <>
+                  <div style={{ fontSize: 13, color: C.ink, lineHeight: 1.5 }}>Orders of <b>₹{earnMin} or more</b> earn Homely Points.</div>
+                  {earnLine}
+                </>
+              : <div data-testid="earn-ok" style={{ fontSize: 13, fontWeight: 700, color: "#2E7D32", padding: "0 0 4px" }}>✓ This order earns Homely Points</div>
+            )}
+            {earnMin > 0 && (belowMinRedeem || usableVouchers.length > 0 || canUsePoints || pointsHint) && (
+              <div style={{ borderTop: "1px dashed #E1BEE7", margin: "8px 0 6px" }} />
+            )}
             {belowMinRedeem && (
               <div style={{ padding: "2px 0 4px" }}>
                 <div style={{ fontSize: 13, color: C.ink }}>You have <b>{pointsBalance} point{pointsBalance === 1 ? "" : "s"}</b>. You can use them from {minRedeem}.</div>
@@ -2998,8 +3076,27 @@ const REWARDS_RATIO = 720 / 1004;
 // Launch version ("Now live", "Start earning today"), shown while loyalty is on;
 // its button opens My Homely.
 const REWARDS_LIVE_ALT = "Now live: Homely Reward Points for all. Sign in and earn points on every order. Only signed-in orders earn Homely Points. Sign in and start earning.";
+const rewardsLiveAlt = (minOrder) => minOrder > 0 ? REWARDS_LIVE_ALT.replace("on every order", `on orders of ₹${minOrder} or more`) : REWARDS_LIVE_ALT;
 
-function RewardsPopup({ onClose, live = false, onOpen }) {
+// The launch art says "on every order." — untrue once the owner sets a
+// minimum order. This covers that line (art pixels y 763–829 of 1004, plain
+// #FCF8EF behind it) with the same font and orange, reading "on orders of ₹120+.".
+// The parent needs position: relative and container-type: inline-size.
+function RewardsMinOrderLine({ minOrder }) {
+  if (!(minOrder > 0)) return null;
+  return (
+    <div aria-hidden="true" data-testid="rewards-min-order" style={{
+      position: "absolute", left: "5.5%", right: "5.5%", top: "76%", height: "6.6%",
+      background: "#FCF8EF", display: "flex", alignItems: "center", justifyContent: "center", pointerEvents: "none",
+      fontFamily: "'Playfair Display', Georgia, serif", fontWeight: 800, color: "#D87229",
+      fontSize: "7.6cqw", lineHeight: 1, whiteSpace: "nowrap", letterSpacing: "-0.01em",
+    }}>
+      on orders of ₹{minOrder}+.
+    </div>
+  );
+}
+
+function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -3011,9 +3108,10 @@ function RewardsPopup({ onClose, live = false, onOpen }) {
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}
       style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
       {/* Width also capped by screen height so the whole card always fits */}
-      <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
-        <img src={live ? "/rewards-popup-signin.jpg" : "/rewards-popup.jpg"} alt={live ? REWARDS_LIVE_ALT : REWARDS_ALT} width={720} height={1004}
+      <div style={{ position: "relative", containerType: "inline-size", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
+        <img src={live ? "/rewards-popup-signin.jpg" : "/rewards-popup.jpg"} alt={live ? rewardsLiveAlt(minOrder) : REWARDS_ALT} width={720} height={1004}
           style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
+        {live && <RewardsMinOrderLine minOrder={minOrder} />}
         <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
         <button type="button" aria-label={live ? "Sign in and start earning: open My Homely" : "Got it"} onClick={live && onOpen ? onOpen : onClose} style={{ ...hit, left: "5%", right: "5%", top: "87%", height: "8%" }} />
       </div>
@@ -3373,6 +3471,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     supabase.rpc("loyalty_enabled").then(({ data, error }) => { if (alive && !error) setRewardsLive(data === true); });
     return () => { alive = false; };
   }, []);
+  // Minimum order that earns points — cart bar nudge and the rewards art's "₹120+" line.
+  const loyaltyInfo = useLoyaltyInfo();
 
   // Read remembered phone on mount (no-op if browser storage isn't available)
   useEffect(() => {
@@ -3910,7 +4010,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
         {/* Reward Points teaser — after every order, once the other pop-ups are closed */}
         {rewardsOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
-          <RewardsPopup live={rewardsLive} onClose={() => setRewardsOrderId(null)}
+          <RewardsPopup live={rewardsLive} minOrder={loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0} onClose={() => setRewardsOrderId(null)}
             onOpen={() => { setRewardsOrderId(null); setStep("homely"); }} />
         )}
       </div>
@@ -4198,6 +4298,9 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
                     <span style={{ fontSize: 14, color: C.inkMid }}>Total</span>
                     <span style={{ fontSize: 24, fontWeight: 800, color: C.ink }}>₹{cartTotal}</span>
                   </div>
+                  <div style={{ margin: "-6px 0 12px" }}>
+                    <PointsNudge info={loyaltyInfo} cartTotal={cartTotal} signedIn={account.signedIn} />
+                  </div>
                   <button className="ht-btn btn-primary btn-lg btn-full" onClick={proceed}>
                     Proceed to Order →
                   </button>
@@ -4293,16 +4396,21 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
           {/* Sticky cart bar — opens modal (phones only; laptops use the Your order panel) */}
           {cartCount > 0 && !isDesktop && (
-            <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: C.white, borderTop: `1px solid ${C.border}`, padding: "14px 20px", display: "flex", justifyContent: "space-between", alignItems: "center", boxShadow: "0 -4px 20px rgba(0,0,0,0.08)", zIndex: 100 }}>
-              <div>
-                <div style={{ fontSize: 13, color: C.inkMid }}>{cartCount} item{cartCount > 1 ? "s" : ""}</div>
-                <div style={{ fontSize: 18, fontWeight: 800, color: C.ink }}>₹{cartTotal}</div>
+            <div style={{ position: "fixed", bottom: 0, left: 0, right: 0, background: C.white, borderTop: `1px solid ${C.border}`, padding: "12px 20px 14px", boxShadow: "0 -4px 20px rgba(0,0,0,0.08)", zIndex: 100 }}>
+              <PointsNudge info={loyaltyInfo} cartTotal={cartTotal} signedIn={account.signedIn} variant="bar" />
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <div style={{ fontSize: 13, color: C.inkMid }}>{cartCount} item{cartCount > 1 ? "s" : ""}</div>
+                  <div style={{ fontSize: 18, fontWeight: 800, color: C.ink }}>₹{cartTotal}</div>
+                </div>
+                <button className="ht-btn btn-primary btn-lg" onClick={proceed}>
+                  Proceed to Order →
+                </button>
               </div>
-              <button className="ht-btn btn-primary btn-lg" onClick={proceed}>
-                Proceed to Order →
-              </button>
             </div>
           )}
+          {/* Room under the last card so the fixed cart bar never covers it */}
+          {cartCount > 0 && !isDesktop && <div aria-hidden="true" style={{ height: 120 }} />}
         </div>
 
         {showModal && (
@@ -4810,15 +4918,18 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       {/* Laptop: Homely Gold | Reward Points side by side (Gold first via order) */}
       <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 28 } : undefined}>
       <div style={isDesktop ? { order: 1 } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+        <div style={{ position: "relative", containerType: "inline-size" }}>
         <img
           src={rewardsLive ? "/rewards-banner-signin.jpg" : "/rewards-banner.jpg"}
-          alt={rewardsLive ? REWARDS_LIVE_ALT : REWARDS_ALT}
+          alt={rewardsLive ? rewardsLiveAlt(loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0) : REWARDS_ALT}
           width={720}
           height={1004}
           loading="lazy"
           {...(rewardsLive ? { role: "button", tabIndex: 0, onClick: () => setStep("homely"), onKeyDown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setStep("homely"); } } } : {})}
           style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)", cursor: rewardsLive ? "pointer" : "default" }}
         />
+        {rewardsLive && <RewardsMinOrderLine minOrder={loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0} />}
+        </div>
       </div>
 
       {/* ═══════ SECTION 3B — HOMELY GOLD LAUNCH BANNER ═══════ */}
