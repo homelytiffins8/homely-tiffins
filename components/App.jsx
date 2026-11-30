@@ -3080,7 +3080,7 @@ const rewardsLiveAlt = (minOrder) => minOrder > 0 ? REWARDS_LIVE_ALT.replace("on
 
 // The launch art says "on every order." — untrue once the owner sets a
 // minimum order. This covers that line (art pixels y 763–829 of 1004, plain
-// #FCF8EF behind it) with the same font and orange, reading "on orders of ₹120+.".
+// #FCF8EF behind it) with the same font and orange, reading "on orders 120 and +".
 // The parent needs position: relative and container-type: inline-size.
 function RewardsMinOrderLine({ minOrder }) {
   if (!(minOrder > 0)) return null;
@@ -3091,7 +3091,7 @@ function RewardsMinOrderLine({ minOrder }) {
       fontFamily: "'Playfair Display', Georgia, serif", fontWeight: 800, color: "#D87229",
       fontSize: "7.6cqw", lineHeight: 1, whiteSpace: "nowrap", letterSpacing: "-0.01em",
     }}>
-      on orders of ₹{minOrder}+.
+      on orders {minOrder} and +
     </div>
   );
 }
