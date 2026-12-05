@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import { WalletPanel, usePaymentsInfo, PayBadge } from "./Payments";
 
 // ─────────────────────────────────────────────────────────────
 // MY HOMELY — customer account
@@ -225,7 +226,8 @@ function SideNav({ account, current, go, onOpenPrefs, onLogout }) {
       {item("orders", "receipt", "My Orders", () => go("orders"))}
       {item("favourites", "heart", "Favourites", () => go("favourites"))}
       {item("rewards", "gift", "Rewards", () => go("rewards"))}
-      {SHOW_CREDIT_LEDGER && item("ledger", "wallet", "Credit ledger", () => go("ledger"))}
+      {item("wallet", "wallet", "Homely Wallet", () => go("wallet"))}
+      {SHOW_CREDIT_LEDGER &&item("ledger", "wallet", "Credit ledger", () => go("ledger"))}
       {item("profile", "user", "Profile & address", () => go("profile"), true)}
       {onOpenPrefs && item("prefs", "utensils", "Food preferences", onOpenPrefs)}
       {item("logout", "logout", "Log out", onLogout)}
@@ -494,11 +496,13 @@ export function MyHomelyLogin({ supabase, onSignedIn, onClose, onHold, backLabel
 // ─────────────────────────────────────────────
 // wide (laptop): profile + account links in a side panel on the left, regular meal and
 // Orders / Favourites / Rewards / Credit on the right. Phones keep the single column.
-export function MyHomely({ supabase, account, towers = [], canOrder, kitchenState = "open", onClose, onOrderAgain, onOpenPrefs, notif, wide = false }) {
-  const [view, setView] = useState("home");
+export function MyHomely({ supabase, account, towers = [], canOrder, kitchenState = "open", onClose, onOrderAgain, onOpenPrefs, notif, wide = false, initialView = null }) {
+  const [view, setView] = useState(initialView || "home");
   const [fav, setFav] = useState(null);
   const [ledger, setLedger] = useState(null);
   const [loadErr, setLoadErr] = useState("");
+  const payInfo = usePaymentsInfo(supabase);
+  const [walletBal, setWalletBal] = useState(null);
 
   const load = useCallback(async () => {
     setLoadErr("");
@@ -506,6 +510,7 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
       const [f, l] = await Promise.all([callRpc(supabase, "my_favourites"), SHOW_CREDIT_LEDGER ? callRpc(supabase, "my_ledger") : null]);
       setFav(f); setLedger(l);
     } catch (e) { setLoadErr(errText(e)); }
+    callRpc(supabase, "my_payment_options").then(o => setWalletBal(o?.wallet ? Number(o.wallet.balance || 0) : null)).catch(() => {});
     account.refresh();
   }, [supabase]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { load(); }, [load]);
@@ -527,6 +532,10 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
   if (view === "favourites") return <FavouritesView fav={fav} canOrder={canOrder} onOrderAgain={onOrderAgain} onBack={back} {...sub("favourites")} />;
   if (view === "rewards") return <RewardsView rewards={account.rewards} onBack={back} onOrder={canOrder ? onClose : null} {...sub("rewards")} />;
   if (view === "ledger" && SHOW_CREDIT_LEDGER) return <LedgerView ledger={ledger} onBack={back} {...sub("ledger")} />;
+  if (view === "wallet") {
+    const s = sub("wallet");
+    return <Shell title="Homely Wallet" onBack={() => { load(); back(); }} backLabel={s.backLabel} wide={s.wide} side={s.side}><WalletPanel supabase={supabase} wide={wide} /></Shell>;
+  }
 
   const regular = fav?.regular;
   const loy = account.rewards?.loyalty;
@@ -600,6 +609,15 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
       valueColor={due > 0 ? HC.orangeDeep : HC.green}
       sub="View credit ledger" />
   );
+  const walletOn = !!(payInfo && payInfo.enabled);
+  const bonusTop = walletOn ? Math.max(0, ...(payInfo.topups || []).map(t => Number(t.bonus) || 0)) : 0;
+  const walletRow = walletOn && (
+    <DashRow icon="wallet" onClick={() => setView("wallet")} style={wide ? { marginBottom: 0 } : undefined}
+      title="Homely Wallet"
+      value={walletBal == null ? "…" : fmtINR(walletBal)}
+      valueColor={HC.green}
+      sub={walletBal > 0 ? "Pay for orders in one tap · Add money" : bonusTop > 0 ? `Add money · get up to ${fmtINR(bonusTop)} extra` : "Add money"} />
+  );
   const accountRows = (
     <>
       <AccountRow first icon="user" title="Profile & address" sub="Delivery details and instructions" onClick={() => setView("profile")} />
@@ -655,7 +673,8 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
               <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 16 }}>
                 {ordersTile}
                 {favouritesTile}
-                {SHOW_CREDIT_LEDGER ? <>{rewardsRow}{creditRow}</> : <div style={{ gridColumn: "1 / -1" }}>{rewardsRow}</div>}
+                {SHOW_CREDIT_LEDGER ? <>{rewardsRow}{creditRow}</> : walletRow ? <>{rewardsRow}{walletRow}</> : <div style={{ gridColumn: "1 / -1" }}>{rewardsRow}</div>}
+                {SHOW_CREDIT_LEDGER && walletRow && <div style={{ gridColumn: "1 / -1" }}>{walletRow}</div>}
               </div>
             </div>
           </div>
@@ -689,6 +708,9 @@ export function MyHomely({ supabase, account, towers = [], canOrder, kitchenStat
 
             {/* 5 · Rewards */}
             {rewardsRow}
+
+            {/* 5b · Homely Wallet (same-day payments) */}
+            {walletRow}
 
             {/* 6 · Credit */}
             {SHOW_CREDIT_LEDGER && creditRow}
@@ -896,6 +918,7 @@ function OrderSummary({ o }) {
           <span>{o.promoLabel || "Discount"}</span><span>−{fmtINR(o.discount)}</span>
         </div>
       )}
+      {o.payStatus && o.status !== "rejected" && <div style={{ paddingTop: 6 }}><PayBadge order={o} customer /></div>}
     </>
   );
 }
