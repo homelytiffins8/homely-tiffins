@@ -266,7 +266,9 @@ export function PaymentChoice({ info, opts, total, value, onChange, signedIn, on
     if (pl.reason === "before_start") laterDesc = <>Available till {fmtDay(pl.until, -1)}. From {fmtDay(pl.until)}, please pay by UPI or Homely Wallet.</>;
     else if (pl.reason === "ok") laterDesc = c.laterOk
       ? <>{fmtRs(pl.due)} due so far · limit {fmtRs(pl.limit)}. Please clear it every week.</>
-      : <>Limit reached: please pay {fmtRs(pl.due)} due to continue.</>;
+      : Number(pl.due || 0) > 0
+        ? <>Over your limit of {fmtRs(pl.limit)}: {fmtRs(pl.due)} is due already. Please clear it, or pay this order by UPI or Wallet.</>
+        : <>This order is over your pay-later limit of {fmtRs(pl.limit)}. Please pay it by UPI or Wallet.</>;
     else laterDesc = "Pay at delivery or later.";
   }
 
@@ -292,6 +294,19 @@ export function OrderPaymentNote({ order, wide, onOpenWallet }) {
   const st = payStatusOf(order);
   if (!st) return null;
   const box = { borderRadius: 12, padding: "12px 14px", marginBottom: wide ? 18 : 16, fontSize: wide ? 14 : 13, lineHeight: 1.5 };
+  if (order.status === "rejected") {
+    if (order.payMethod === "wallet" && st === "paid") return (
+      <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
+        <b>{fmtRs(order.total)} is back in your Homely Wallet.</b> You can use it on your next order.
+      </div>
+    );
+    if (order.payMethod === "upi" && (st === "paid" || st === "to_check")) return (
+      <div style={{ ...box, background: P.amberBg, border: "1px solid #F3D98B", color: P.amber }}>
+        <b>Paid {fmtRs(order.total)} by UPI for this order?</b> Call us on <a href="tel:8006222000" style={{ color: P.amber }}>8006222000</a> and we'll sort it out.
+      </div>
+    );
+    return null;
+  }
   if (st === "paid") return (
     <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
       <b>✓ Paid</b>{order.payMethod === "wallet" ? " from your Homely Wallet" : order.payMethod === "upi" ? " by UPI" : ""}. Thank you!
@@ -355,6 +370,16 @@ export function WalletPanel({ supabase, wide = false }) {
     if (error) setErr(errMsg(error)); else setW(data);
   }, [supabase]);
   useEffect(() => { load(); }, [load]);
+  // While a top-up is being checked, look again every 20 s and when the page comes back.
+  const hasPending = (w?.entries || []).some(e => e.status === "pending");
+  useEffect(() => {
+    if (!hasPending) return;
+    const t = setInterval(() => { if (!document.hidden) load(); }, 20000);
+    const onVis = () => { if (!document.hidden) load(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
+  }, [hasPending, load]);
+  useEffect(() => { if (!hasPending && note && w) setNote(""); }, [hasPending]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!info) return <div style={{ padding: 28, textAlign: "center", color: P.inkMid, fontSize: 13 }}>Loading…</div>;
   if (!info.enabled) return <div style={{ padding: 20, color: P.inkMid, fontSize: 14 }}>Homely Wallet isn't available yet.</div>;
@@ -452,16 +477,24 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
   const [wallet, setWallet] = useState(null);
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
+  const [last, setLast] = useState(null); // { id, name, label } — the order just marked, for Undo
   const load = useCallback(async () => {
     const { data, error } = await supabase.rpc("staff_wallet_overview");
     if (!error) setWallet(data);
   }, [supabase]);
-  useEffect(() => { load(); const t = setInterval(load, 45000); return () => clearInterval(t); }, [load]);
+  useEffect(() => {
+    load();
+    const t = setInterval(() => { if (!document.hidden) load(); }, 20000);
+    const onVis = () => { if (!document.hidden) load(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
+  }, [load]);
 
   const live = (orders || []).filter(o => o.status !== "rejected");
   const sum = (f) => live.filter(f).reduce((s, o) => s + (Number(o.total) || 0), 0);
   const toCheck = live.filter(o => payStatusOf(o) === "to_check").sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
   const pendingTopups = wallet?.pending || [];
+  const topupSum = pendingTopups.reduce((s, t) => s + (Number(t.amount) || 0), 0);
   if (!live.some(o => o.payMethod) && pendingTopups.length === 0) return null;
 
   const act = async (key, fn) => {
@@ -495,18 +528,27 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
         <span style={{ fontSize: 13, fontWeight: 800, color: C.ink, marginRight: 4 }}>💳 Payments today</span>
         {pill(`Paid ${fmtRs(sum(o => payStatusOf(o) === "paid"))}`, P.green, P.greenBg)}
-        {pill(`To check ${fmtRs(sum(o => payStatusOf(o) === "to_check"))}`, P.orangeDeep, P.orangeBg)}
+        {pill(`To check ${fmtRs(sum(o => payStatusOf(o) === "to_check") + topupSum)}`, P.orangeDeep, P.orangeBg)}
         {pill(`Pay later ${fmtRs(sum(o => payStatusOf(o) === "later"))}`, P.blue, P.blueBg)}
         {pill(`To collect ${fmtRs(sum(o => payStatusOf(o) === "unpaid"))}`, P.red, P.redBg)}
       </div>
       {err && <div style={{ color: C.red, fontSize: 12.5, marginTop: 8 }}>{err}</div>}
+      {last && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10, background: P.cream || "#FBF6EE", borderRadius: 9, padding: "7px 10px", fontSize: 12.5, color: C.inkMid }}>
+          <span style={{ flex: 1, minWidth: 0 }}>{last.label}</span>
+          <button type="button" disabled={!!busy} onClick={() => act(last.id, async () => { await onSetPayment(last.id, "to_check"); setLast(null); })}
+            style={{ border: "none", background: "none", color: P.orange, fontWeight: 800, fontSize: 12.5, cursor: "pointer", fontFamily: "inherit", padding: 0 }}>Undo</button>
+          <button type="button" aria-label="Close" onClick={() => setLast(null)}
+            style={{ border: "none", background: "none", color: C.inkMid, fontSize: 14, cursor: "pointer", fontFamily: "inherit", padding: "0 2px" }}>✕</button>
+        </div>
+      )}
       {(toCheck.length > 0 || pendingTopups.length > 0) && (
         <div style={{ marginTop: 10 }}>
           <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>Check in your UPI app, then tap</div>
           {toCheck.map(o => row(o.id, `${o.customerName || "Customer"} · ${o.tower || ""}-${o.flat || ""}`,
             `Order ${orderPayRef(o.id)} · ${new Date(o.createdAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}`, o.total, [
-              btn("Not received", () => act(o.id, () => onSetPayment(o.id, "unpaid")), "no", o.id),
-              btn("Mark paid", () => act(o.id, () => onSetPayment(o.id, "paid")), "ok", o.id),
+              btn("Not received", () => act(o.id, async () => { await onSetPayment(o.id, "unpaid"); setLast({ id: o.id, label: `${o.customerName || "Order"} ${fmtRs(o.total)} marked not received.` }); }), "no", o.id),
+              btn("Mark paid", () => act(o.id, async () => { await onSetPayment(o.id, "paid"); setLast({ id: o.id, label: `✓ ${o.customerName || "Order"} ${fmtRs(o.total)} marked paid.` }); }), "ok", o.id),
             ]))}
           {pendingTopups.map(t => row(t.id, `Wallet top-up · ${t.name || t.phone}${t.tower ? ` · ${t.tower}-${t.flat || ""}` : ""}`,
             `${t.ref} · ${new Date(t.date).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}${Number(t.bonus) > 0 ? ` · +${fmtRs(t.bonus)} bonus when confirmed` : ""}`, t.amount, [
@@ -523,11 +565,13 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
 export function OrderCardPayment({ order, onSetPayment }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [undoTo, setUndoTo] = useState(null); // status to go back to after a tap here
   const st = payStatusOf(order);
   if (!st) return null;
-  const run = async (s) => {
+  const run = async (s, isUndo) => {
     setErr(""); setBusy(true);
-    try { await onSetPayment(order.id, s); } catch (e) { setErr(errMsg(e)); }
+    const prev = st;
+    try { await onSetPayment(order.id, s); setUndoTo(isUndo ? null : prev); } catch (e) { setErr(errMsg(e)); }
     setBusy(false);
   };
   const canMark = order.payMethod !== "wallet" && order.payMethod !== "free" && order.status !== "rejected";
@@ -541,6 +585,10 @@ export function OrderCardPayment({ order, onSetPayment }) {
       {canMark && (st === "to_check" || st === "unpaid") && b("Mark paid", "paid", "ok")}
       {canMark && st === "to_check" && b("Not received", "unpaid", "no")}
       {canMark && st === "later" && b("Paid now", "paid", "ok")}
+      {canMark && undoTo && undoTo !== st && (
+        <button type="button" disabled={busy} onClick={() => run(undoTo, true)}
+          style={{ border: "none", background: "none", color: P.orange, fontWeight: 800, fontSize: 11.5, cursor: busy ? "wait" : "pointer", fontFamily: "inherit", padding: "5px 4px" }}>Undo</button>
+      )}
       {err && <span style={{ fontSize: 11.5, color: P.red }}>{err}</span>}
     </div>
   );

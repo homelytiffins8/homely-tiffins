@@ -1453,10 +1453,14 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const payOn = !!(payInfo && payInfo.enabled);
   const choices = payOn ? payChoices(payInfo, payOpts, finalTotal, signedInHere) : null;
   // Keep a valid choice: default to Wallet when it covers the order, else UPI.
+  // Until the customer taps a choice, follow the default as the balance loads.
+  const payPicked = useRef(false);
+  const pickPayMethod = (m) => { payPicked.current = true; setPayMethod(m); };
   useEffect(() => {
     if (!payOn) return;
     const ok = payMethod === "upi" || (payMethod === "wallet" && choices?.walletOk) || (payMethod === "later" && choices?.laterOk);
-    if (!ok) setPayMethod(defaultPayMethod(payInfo, payOpts, finalTotal, signedInHere));
+    const def = defaultPayMethod(payInfo, payOpts, finalTotal, signedInHere);
+    if (!ok || (!payPicked.current && def && def !== payMethod)) setPayMethod(def);
   }, [payOn, payOpts, finalTotal, signedInHere, choices?.walletOk, choices?.laterOk]); // eslint-disable-line react-hooks/exhaustive-deps
   const payLoading = !payInfo; // settings not loaded yet (a moment after opening)
   // Under the minimum that earns points: how far off, and a way back to the menu.
@@ -1790,7 +1794,7 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         )}
 
         {payOn && finalTotal > 0 && (
-          <PaymentChoice info={payInfo} opts={payOpts} total={finalTotal} value={payMethod} onChange={setPayMethod}
+          <PaymentChoice info={payInfo} opts={payOpts} total={finalTotal} value={payMethod} onChange={pickPayMethod}
             signedIn={signedInHere} onSignIn={account?.signedIn ? null : onSignIn} onTopUp={account?.signedIn ? onTopUp : null} />
         )}
         <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: wide ? 18 : 24, opacity: payLoading ? 0.6 : 1 }} disabled={payLoading} onClick={handleConfirm}>
@@ -3947,7 +3951,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             <OrderTracker status={live.status} horizontal={isDesktop} />
           </div>
 
-          {!isRejected && <OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null} />}
+          {<OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null} />}
 
           {stuckPending && (
             <div className="ht-card slide-in" style={{
