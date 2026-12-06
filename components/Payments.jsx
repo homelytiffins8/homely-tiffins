@@ -473,7 +473,10 @@ export function WalletPanel({ supabase, wide = false }) {
 // ─────────────────────────────────────────────
 // OWNER — Orders tab: payments to check (UPI orders + Wallet top-ups)
 // ─────────────────────────────────────────────
-export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
+// toCheckOrders (optional): every UPI order still waiting for a check, from any
+// day — given by the dashboard so older ones don't drop off after midnight.
+// onChanged: tells the dashboard to refresh its count after a top-up check.
+export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayment, onChanged, C }) {
   const [wallet, setWallet] = useState(null);
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
@@ -492,10 +495,19 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
 
   const live = (orders || []).filter(o => o.status !== "rejected");
   const sum = (f) => live.filter(f).reduce((s, o) => s + (Number(o.total) || 0), 0);
-  const toCheck = live.filter(o => payStatusOf(o) === "to_check").sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const toCheck = (toCheckOrders || live.filter(o => payStatusOf(o) === "to_check"))
+    .slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const toCheckSum = toCheck.reduce((s, o) => s + (Number(o.total) || 0), 0);
   const pendingTopups = wallet?.pending || [];
   const topupSum = pendingTopups.reduce((s, t) => s + (Number(t.amount) || 0), 0);
-  if (!live.some(o => o.payMethod) && pendingTopups.length === 0) return null;
+  if (!live.some(o => o.payMethod) && pendingTopups.length === 0 && toCheck.length === 0) return null;
+  const todayKey = new Date().toDateString();
+  const whenText = (d) => {
+    const dt = new Date(d);
+    const time = dt.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+    return dt.toDateString() === todayKey ? time : `${dt.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}, ${time}`;
+  };
+  const olderCount = toCheck.filter(o => new Date(o.createdAt).toDateString() !== todayKey).length;
 
   const act = async (key, fn) => {
     setErr(""); setBusy(key);
@@ -506,6 +518,7 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
     const { error } = await supabase.rpc("staff_wallet_check", { p_id: id, p_ok: ok });
     if (error) throw error;
     await load();
+    if (onChanged) onChanged();
   });
 
   const pill = (t, col, bg) => <span style={{ fontSize: 11.5, fontWeight: 800, color: col, background: bg, borderRadius: 20, padding: "4px 10px", whiteSpace: "nowrap" }}>{t}</span>;
@@ -528,7 +541,7 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
         <span style={{ fontSize: 13, fontWeight: 800, color: C.ink, marginRight: 4 }}>💳 Payments today</span>
         {pill(`Paid ${fmtRs(sum(o => payStatusOf(o) === "paid"))}`, P.green, P.greenBg)}
-        {pill(`To check ${fmtRs(sum(o => payStatusOf(o) === "to_check") + topupSum)}`, P.orangeDeep, P.orangeBg)}
+        {pill(`To check ${fmtRs(toCheckSum + topupSum)}`, P.orangeDeep, P.orangeBg)}
         {pill(`Pay later ${fmtRs(sum(o => payStatusOf(o) === "later"))}`, P.blue, P.blueBg)}
         {pill(`To collect ${fmtRs(sum(o => payStatusOf(o) === "unpaid"))}`, P.red, P.redBg)}
       </div>
@@ -545,8 +558,13 @@ export function OwnerPaymentsStrip({ supabase, orders, onSetPayment, C }) {
       {(toCheck.length > 0 || pendingTopups.length > 0) && (
         <div style={{ marginTop: 10 }}>
           <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>Check in your UPI app, then tap</div>
+          {olderCount > 0 && (
+            <div style={{ fontSize: 12, color: P.red, background: P.redBg, borderRadius: 8, padding: "6px 9px", margin: "6px 0 4px", lineHeight: 1.4 }}>
+              {olderCount} from earlier days still not checked. Unchecked orders never show up in Credit, so please clear them.
+            </div>
+          )}
           {toCheck.map(o => row(o.id, `${o.customerName || "Customer"} · ${o.tower || ""}-${o.flat || ""}`,
-            `Order ${orderPayRef(o.id)} · ${new Date(o.createdAt).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}`, o.total, [
+            `Order ${orderPayRef(o.id)} · ${whenText(o.createdAt)}${o.status === "delivered" ? " · delivered" : ""}`, o.total, [
               btn("Not received", () => act(o.id, async () => { await onSetPayment(o.id, "unpaid"); setLast({ id: o.id, label: `${o.customerName || "Order"} ${fmtRs(o.total)} marked not received.` }); }), "no", o.id),
               btn("Mark paid", () => act(o.id, async () => { await onSetPayment(o.id, "paid"); setLast({ id: o.id, label: `✓ ${o.customerName || "Order"} ${fmtRs(o.total)} marked paid.` }); }), "ok", o.id),
             ]))}

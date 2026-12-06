@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
 import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
 import { LoyaltyCenter } from "./LoyaltyCenter";
-import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter } from "./Payments";
+import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter } from "./Payments";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -9060,6 +9060,34 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
     return Array.from(map.values());
   }, [todayOrders, ordersHistory]);
 
+  // Same-day payments: UPI orders still waiting for a check (any day) + Wallet
+  // top-ups waiting. An unchecked UPI order never becomes a due, so it stays on
+  // the Payments tab, with a red count on the tab, until someone taps a button.
+  const [payCheck, setPayCheck] = useState({ orders: [], topups: 0 });
+  const loadPayCheck = useCallback(async () => {
+    const { data, error } = await supabase.rpc("staff_payments_to_check");
+    if (!error && data) setPayCheck({ orders: (data.orders || []).map(rowToOrder), topups: Number(data.topups) || 0 });
+  }, []);
+  useEffect(() => {
+    loadPayCheck();
+    const t = setInterval(() => { if (!document.hidden) loadPayCheck(); }, 60000);
+    const onVis = () => { if (!document.hidden) loadPayCheck(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
+  }, [loadPayCheck]);
+  const unchecked = useMemo(() => {
+    const map = new Map();
+    payCheck.orders.forEach(o => map.set(o.id, o));
+    // The live copies (realtime) are fresher than the last server check.
+    [...(ordersHistory || []), ...dashboardOrders].forEach(o => { if (o && (map.has(o.id) || payStatusOf(o) === "to_check")) map.set(o.id, o); });
+    return Array.from(map.values()).filter(o => o.status !== "rejected" && payStatusOf(o) === "to_check");
+  }, [payCheck.orders, dashboardOrders, ordersHistory]);
+  const paymentsAlert = unchecked.length + payCheck.topups;
+  const setPayment = useCallback(async (orderId, status) => {
+    await onSetPayment(orderId, status);
+    setPayCheck(prev => ({ ...prev, orders: prev.orders.map(o => o.id === orderId ? { ...o, payStatus: status } : o) }));
+  }, [onSetPayment]);
+
   const pendingCount = dashboardOrders.filter(o => o.status === "pending").length;
   const creditAlert = credit.filter(c => c.balance > 0).length;
   const unreadContactCount = (contactMessages || []).filter(m => !m.read).length;
@@ -9175,11 +9203,16 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
                 {creditAlert}
               </span>
             )}
+            {t.id === "payments" && paymentsAlert > 0 && (
+              <span title={`${paymentsAlert} payment${paymentsAlert > 1 ? "s" : ""} to check`} style={{ position: "absolute", top: 8, right: 4, background: C.red, color: C.white, borderRadius: "50%", width: 16, height: 16, fontSize: 9, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                {paymentsAlert}
+              </span>
+            )}
           </button>
         ))}
       </div>
       <div style={{ maxWidth: 680, margin: "0 auto", padding: "0 16px 40px" }}>
-        {tab === "orders"    && <OrderDashboard todayOrders={dashboardOrders} onAdvance={onAdvanceOrder} onReject={onRejectOrder} onSetPayment={onSetPayment} />}
+        {tab === "orders"    && <OrderDashboard todayOrders={dashboardOrders} onAdvance={onAdvanceOrder} onReject={onRejectOrder} onSetPayment={setPayment} />}
         {tab === "batches"   && <BatchBoard orders={dashboardOrders} onAdvanceMany={onAdvanceOrders} />}{/* TEMP-BATCH-BOARD */}
         {tab === "menu"      && <MenuEditor menu={menu} onSave={onSaveMenu} />}
         {tab === "plans"     && <PlanMenuEditor planConfig={planConfig} onSave={onSavePlanConfig} />}
@@ -9191,7 +9224,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
         {tab === "payments"  && sensitiveUnlocked && (
           <div style={{ paddingTop: 20 }}>
             {/* Same-day payments: today's totals + UPI orders / Wallet top-ups to check */}
-            <OwnerPaymentsStrip supabase={supabase} orders={dashboardOrders} onSetPayment={onSetPayment} C={C} />
+            <OwnerPaymentsStrip supabase={supabase} orders={dashboardOrders} toCheckOrders={unchecked} onSetPayment={setPayment} onChanged={loadPayCheck} C={C} />
             <OwnerPaymentsCenter supabase={supabase} C={C} />
           </div>
         )}
