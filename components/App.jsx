@@ -6482,8 +6482,6 @@ function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment }) {
 
   return (
     <div style={{ padding: "20px 0" }}>
-      {/* Same-day payments: today's totals + UPI orders / Wallet top-ups to check */}
-      {onSetPayment && <OwnerPaymentsStrip supabase={supabase} orders={todayOrders} onSetPayment={onSetPayment} C={C} />}
       {/* Top stats row */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 8, marginBottom: 20 }}>
         {[
@@ -9190,7 +9188,13 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
           <PinGate label={tabs.find(t => t.id === tab)?.label.replace(/^\S+\s/, "")} onUnlock={() => setUnlockedTab(tab)} />
         )}
         {tab === "credit"    && sensitiveUnlocked && <CreditLedger credit={credit} todayOrders={todayOrders} ordersHistory={ordersHistory} onAddCredit={onAddCredit} onDeleteEntry={onDeleteCreditEntry} onResetCustomer={onResetCreditCustomer} onDeleteCustomer={onDeleteCreditCustomer} onReconcile={onReconcileCredit} onPreviewReconcile={onPreviewReconcile} />}
-        {tab === "payments"  && sensitiveUnlocked && <OwnerPaymentsCenter supabase={supabase} C={C} />}
+        {tab === "payments"  && sensitiveUnlocked && (
+          <div style={{ paddingTop: 20 }}>
+            {/* Same-day payments: today's totals + UPI orders / Wallet top-ups to check */}
+            <OwnerPaymentsStrip supabase={supabase} orders={dashboardOrders} onSetPayment={onSetPayment} C={C} />
+            <OwnerPaymentsCenter supabase={supabase} C={C} />
+          </div>
+        )}
         {tab === "analytics" && sensitiveUnlocked && <AnalyticsPanel todayOrders={todayOrders} ordersHistory={ordersHistory} customers={customers} onResetAllData={onResetAllData} onOpenCustomer={(id) => { setOpenCustomerId(id); setTab("customers"); }} />}
         {tab === "customers" && sensitiveUnlocked && <CustomersSection supabase={supabase} C={C} openCustomerId={openCustomerId} onOpened={() => setOpenCustomerId(null)} />}
         {tab === "loyalty"   && sensitiveUnlocked && <LoyaltyCenter supabase={supabase} C={C} />}
