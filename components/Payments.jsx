@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, Fragment } from "react";
 import { createPortal } from "react-dom";
 import QRCode from "qrcode";
 
@@ -741,6 +741,9 @@ export function OwnerPaymentsCenter({ supabase, C }) {
   const [add, setAdd] = useState({ phone: "", limit: "500" });
   const [adj, setAdj] = useState({ phone: "", amount: "", note: "" });
   const [adjMsg, setAdjMsg] = useState("");
+  // 🗑 on a row: { kind: "pl" | "wallet", phone, name } waiting for "Remove"; or a note why it can't
+  const [confirm, setConfirm] = useState(null);
+  const [showHidden, setShowHidden] = useState(false);
 
   const load = useCallback(async () => {
     setErr("");
@@ -777,6 +780,40 @@ export function OwnerPaymentsCenter({ supabase, C }) {
     load();
   };
 
+  const doRemove = async () => {
+    if (!confirm) return;
+    setErr(""); setBusy(true);
+    const { data, error } = confirm.kind === "pl"
+      ? await supabase.rpc("staff_pay_later_remove", { p_phone: confirm.phone })
+      : await supabase.rpc("staff_wallet_hide", { p_phone: confirm.phone, p_hide: true });
+    setBusy(false);
+    if (error) { setErr(errMsg(error)); return; }
+    if (confirm.kind === "pl") setList(data || []); else setWallet(data);
+    setConfirm(null);
+  };
+  const unhide = async (phone) => {
+    setErr(""); setBusy(true);
+    const { data, error } = await supabase.rpc("staff_wallet_hide", { p_phone: phone, p_hide: false });
+    setBusy(false);
+    if (error) setErr(errMsg(error)); else setWallet(data);
+  };
+  const binBtn = (onClick, label, dim) => (
+    <button type="button" disabled={busy} onClick={onClick} aria-label={label} title={label}
+      style={{ flex: "0 0 30px", width: 30, height: 30, borderRadius: 8, border: `1.5px solid ${dim ? C.border : "#F0B8B0"}`, background: "#fff", color: dim ? "#CFC4B4" : C.red, fontSize: 14, cursor: busy ? "wait" : "pointer", padding: 0, display: "flex", alignItems: "center", justifyContent: "center" }}>🗑</button>
+  );
+  const confirmBox = (text, isNote) => (
+    <div style={{ background: isNote ? P.amberBg : C.redLight, color: isNote ? P.amber : C.red, borderRadius: 10, padding: "10px 12px", margin: "2px 0 10px", fontSize: 12.5, lineHeight: 1.45 }}>
+      {text}
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        {!isNote && <button type="button" disabled={busy} onClick={doRemove} style={{ border: "none", background: C.red, color: "#fff", borderRadius: 8, padding: "7px 12px", fontFamily: "inherit", fontWeight: 800, fontSize: 12.5, cursor: busy ? "wait" : "pointer" }}>{busy ? "Removing…" : "Remove"}</button>}
+        <button type="button" onClick={() => setConfirm(null)} style={{ border: `1px solid ${C.border}`, background: "#fff", color: C.inkMid, borderRadius: 8, padding: "7px 12px", fontFamily: "inherit", fontWeight: 800, fontSize: 12.5, cursor: "pointer" }}>{isNote ? "OK" : "Cancel"}</button>
+      </div>
+    </div>
+  );
+  const allBalances = wallet?.balances || [];
+  const hiddenCount = allBalances.filter(b => b.hidden).length;
+  const shownBalances = allBalances.filter(b => showHidden || !b.hidden);
+
   const input = { border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px", fontSize: 13, fontFamily: "inherit", minWidth: 0 };
   const h = { fontSize: 15, fontWeight: 800, color: C.ink, margin: "22px 0 4px" };
   const sub = { fontSize: 12, color: C.inkMid, marginBottom: 10, lineHeight: 1.45 };
@@ -798,7 +835,8 @@ export function OwnerPaymentsCenter({ supabase, C }) {
         {!list ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>Loading…</div>
           : list.length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No one yet.</div>
           : list.map(r => (
-            <div key={r.phone} style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 0", borderBottom: `1px solid ${C.border}`, flexWrap: "wrap" }}>
+            <Fragment key={r.phone}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 0", borderBottom: `1px solid ${C.border}`, flexWrap: "wrap" }}>
               <div style={{ flex: "1 1 160px", minWidth: 0 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 800, color: C.ink }}>{r.name || r.phone}{r.tower ? ` · ${r.tower}-${r.flat || ""}` : ""}</div>
                 <div style={{ fontSize: 11.5, color: C.inkMid }}>{r.phone} · due now <b style={{ color: Number(r.due) > Number(r.limit) ? C.red : C.ink }}>{fmtRs(r.due)}</b></div>
@@ -814,7 +852,11 @@ export function OwnerPaymentsCenter({ supabase, C }) {
                 style={{ position: "relative", width: 44, height: 24, borderRadius: 12, border: "none", background: r.enabled ? "#4CAF50" : "#CFC4B4", cursor: "pointer", padding: 0, flexShrink: 0 }}>
                 <span style={{ position: "absolute", top: 2, left: r.enabled ? 22 : 2, width: 20, height: 20, borderRadius: "50%", background: "#fff", transition: "left .15s" }} />
               </button>
+              {binBtn(() => setConfirm({ kind: "pl", phone: r.phone, name: r.name || r.phone }), `Remove ${r.name || r.phone} from Pay later`)}
             </div>
+            {confirm && confirm.kind === "pl" && confirm.phone === r.phone && confirmBox(
+              <>Remove <b>{confirm.name}</b> from Pay later? They won't see Pay later at checkout.{Number(r.due) > 0 ? ` Their ${fmtRs(r.due)} due stays in Credit.` : " Any dues stay in Credit."}</>)}
+            </Fragment>
           ))}
         <div style={{ display: "flex", gap: 8, padding: "12px 0", flexWrap: "wrap", alignItems: "center" }}>
           <input style={{ ...input, flex: "1 1 140px" }} placeholder="Phone number" inputMode="numeric" value={add.phone} onChange={e => setAdd(p => ({ ...p, phone: e.target.value }))} />
@@ -834,13 +876,31 @@ export function OwnerPaymentsCenter({ supabase, C }) {
           </div>
         ))}
         {!wallet ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>Loading…</div>
-          : (wallet.balances || []).length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No Wallet money yet.</div>
-          : wallet.balances.map(b => (
-            <div key={b.phone} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "9px 0", borderBottom: `1px solid ${C.border}`, fontSize: 13 }}>
-              <span style={{ minWidth: 0 }}><b>{b.name || b.phone}</b>{b.tower ? ` · ${b.tower}-${b.flat || ""}` : ""} <span style={{ color: C.inkLight }}>· {b.phone}</span></span>
-              <b style={{ color: Number(b.balance) > 0 ? P.green : C.ink, whiteSpace: "nowrap" }}>{fmtRs(b.balance)}</b>
-            </div>
-          ))}
+          : allBalances.length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No Wallet money yet.</div>
+          : shownBalances.length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No one to show. Everyone with ₹0 has been removed.</div>
+          : shownBalances.map(b => {
+            const bal = Number(b.balance) || 0;
+            const name = b.name || b.phone;
+            return (
+              <Fragment key={b.phone}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 0", borderBottom: `1px solid ${C.border}`, fontSize: 13, opacity: b.hidden ? 0.6 : 1 }}>
+                  <span style={{ flex: 1, minWidth: 0 }}><b>{name}</b>{b.tower ? ` · ${b.tower}-${b.flat || ""}` : ""} <span style={{ color: C.inkLight }}>· {b.phone}</span>{b.hidden ? <span style={{ color: C.inkLight }}> · removed</span> : null}</span>
+                  <b style={{ color: bal > 0 ? P.green : C.ink, whiteSpace: "nowrap" }}>{fmtRs(bal)}</b>
+                  {b.hidden
+                    ? <button type="button" disabled={busy} onClick={() => unhide(b.phone)} style={{ border: "none", background: "none", color: P.orange, fontWeight: 800, fontSize: 12, cursor: busy ? "wait" : "pointer", fontFamily: "inherit", padding: "0 2px" }}>Put back</button>
+                    : binBtn(() => setConfirm({ kind: "wallet", phone: b.phone, name, bal }), bal !== 0 ? `${name} has ${fmtRs(bal)} — can't remove yet` : `Remove ${name} from this list`, bal !== 0)}
+                </div>
+                {confirm && confirm.kind === "wallet" && confirm.phone === b.phone && (bal !== 0
+                  ? confirmBox(<><b>{name}</b> has {fmtRs(bal)} in their Wallet. Set it to ₹0 below first (for example after refunding them), then remove.</>, true)
+                  : confirmBox(<>Remove <b>{name}</b> from this list? Their Wallet history is kept. If they add money again, they come back here.</>))}
+              </Fragment>
+            );
+          })}
+        {hiddenCount > 0 && (
+          <button type="button" onClick={() => setShowHidden(s => !s)} style={{ border: "none", background: "none", color: P.orange, fontWeight: 800, fontSize: 12, cursor: "pointer", fontFamily: "inherit", padding: "10px 0 2px" }}>
+            {showHidden ? "Hide removed" : `Show ${hiddenCount} removed`}
+          </button>
+        )}
         <div style={{ fontSize: 12, fontWeight: 800, color: C.inkMid, margin: "12px 0 6px" }}>Add or remove Wallet money by hand (e.g. cash top-up)</div>
         <div style={{ display: "flex", gap: 8, paddingBottom: 12, flexWrap: "wrap" }}>
           <input style={{ ...input, flex: "1 1 120px" }} placeholder="Phone" inputMode="numeric" value={adj.phone} onChange={e => setAdj(p => ({ ...p, phone: e.target.value }))} />
