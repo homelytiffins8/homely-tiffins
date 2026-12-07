@@ -3120,6 +3120,50 @@ function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
 }
 
 // ─────────────────────────────────────────────
+// SAME-DAY PAYMENT POSTER — "credit is closing" notice
+// public/pay-popup.jpg (with ✕ and "Got it" drawn in) opens once a day on the
+// home page; public/pay-banner.jpg (no button) sits on the home page above
+// Reward Points. Both disappear on their own after PAY_POSTER_UNTIL (IST).
+// Art source: homely web app data\payment-poster-mockup\poster.html.
+// Doesn't need the payments backend, so it can run on production before it.
+// ─────────────────────────────────────────────
+const PAY_POSTER_UNTIL = "2026-12-13";
+const PAY_POSTER_ALT = "Starting Monday, 14 December: pay the same day, the easy way. Credit (pay later) is closing next week. From 14 Dec, please pay for each order on the same day. 3 easy ways to pay: UPI (scan the QR or tap to pay with any UPI app at checkout), Homely Wallet (add ₹1,000 get ₹20 extra, add ₹2,000 get ₹50 extra), or cash on delivery.";
+const PAY_POSTER_SEEN_KEY = "htPayPosterSeen"; // IST date the pop-up was last shown on this device
+const payPosterOn = () => todayStr() <= PAY_POSTER_UNTIL;
+function payPopupDue() {
+  if (!payPosterOn()) return false;
+  try {
+    if (localStorage.getItem("ht_owner_device") === "1") return false; // not on the kitchen/owner laptop
+    return localStorage.getItem(PAY_POSTER_SEEN_KEY) !== todayStr();
+  } catch { return false; }
+}
+function markPayPopupSeen() {
+  try { localStorage.setItem(PAY_POSTER_SEEN_KEY, todayStr()); } catch { /* storage blocked */ }
+}
+
+function PayPosterPopup({ onClose }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const hit = { position: "absolute", background: "transparent", border: "none", padding: 0, cursor: "pointer" };
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Same-day payment notice" data-testid="pay-poster-popup"
+      onClick={e => { if (e.target === e.currentTarget) onClose(); }}
+      style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
+      <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
+        <img src="/pay-popup.jpg" alt={PAY_POSTER_ALT} width={720} height={1004}
+          style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
+        <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
+        <button type="button" aria-label="Got it" onClick={onClose} style={{ ...hit, left: "5%", right: "5%", top: "89.5%", height: "6.5%" }} />
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
 // TIMED KITCHEN PAUSE
 // Owner stops orders for N minutes (busy kitchen) without switching the
 // kitchen off. KEYS.kitchenPause holds { until, message }; {} = not paused.
@@ -3464,6 +3508,12 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const [acqState, setAcqState] = useState("closed");
   // Reward Points teaser: holds the just-placed order id; opens after the pop-ups above are done.
   const [rewardsOrderId, setRewardsOrderId] = useState(null);
+  // Same-day payment poster pop-up: once a day per device, on the home page, till PAY_POSTER_UNTIL.
+  const [payPopup, setPayPopup] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => { if (payPopupDue()) { markPayPopupSeen(); setPayPopup(true); } }, 900);
+    return () => clearTimeout(t);
+  }, []);
   // Reward Points artwork: launch version while loyalty is on, "coming soon" otherwise.
   const [rewardsLive, setRewardsLive] = useState(false);
   useEffect(() => {
@@ -4914,6 +4964,14 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         )}
       </div>
 
+      {/* Same-day payment poster (till PAY_POSTER_UNTIL), above Reward Points */}
+      {payPosterOn() && (
+        <div style={isDesktop ? { maxWidth: 480, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+          <img src="/pay-banner.jpg" alt={PAY_POSTER_ALT} width={720} height={932} loading="lazy"
+            style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.6%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }} />
+        </div>
+      )}
+
       {/* ═══════ SECTION 3A — HOMELY REWARD POINTS (coming soon) ═══════ */}
       {/* Laptop: Homely Gold | Reward Points side by side (Gold first via order) */}
       <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px", display: "grid", gridTemplateColumns: "1fr 1fr", gap: 28 } : undefined}>
@@ -5255,8 +5313,11 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         </button>
       </div>
 
+      {payPopup && !showInvalidPhone && !showContact && !showRatingModal && (
+        <PayPosterPopup onClose={() => setPayPopup(false)} />
+      )}
       {showInvalidPhone && <InvalidPhoneModal onClose={() => setShowInvalidPhone(false)} />}
-      {showContact && <ContactUsModal contactInfo={contactInfo} onSubmitMessage={onSubmitContactMessage} onClose={() => setShowContact(false)} />}
+      {showContact &&<ContactUsModal contactInfo={contactInfo} onSubmitMessage={onSubmitContactMessage} onClose={() => setShowContact(false)} />}
 
       {/* Rating popup — shown after "Order Now" is tapped, before moving to the order page */}
       {showRatingModal && unratedOrder && (
