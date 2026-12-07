@@ -670,7 +670,8 @@ export function OwnerPaymentsCenter({ supabase, C }) {
       {info && (
         <div className="ht-card" style={{ padding: "12px 14px", fontSize: 12.5, color: C.inkMid, lineHeight: 1.6 }}>
           UPI ID <b style={{ color: C.ink }}>{info.upiId}</b> · Pay-now starts <b style={{ color: C.ink }}>{fmtDay(info.startDate)}</b>
-          {info.strict ? " (on)" : ` — until then everyone can still pick Pay later`} · Top-ups {(info.topups || []).map(t => `${fmtRs(t.amount)}${Number(t.bonus) ? ` +${fmtRs(t.bonus)}` : ""}`).join(", ")}
+          {info.strict ? " (on)" : info.payLater === false ? "" : ` — until then everyone can still pick Pay later`}
+          {info.payLater === false && <> · <b style={{ color: P.red }}>Pay later is stopped for everyone</b> (the list below is kept for later)</>} · Top-ups {(info.topups || []).map(t => `${fmtRs(t.amount)}${Number(t.bonus) ? ` +${fmtRs(t.bonus)}` : ""}`).join(", ")}
         </div>
       )}
       {err && <div style={{ background: C.redLight, color: C.red, borderRadius: 8, padding: "8px 10px", fontSize: 12.5, marginTop: 10 }}>{err}</div>}
