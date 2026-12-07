@@ -244,7 +244,9 @@ export function PaymentChoice({ info, opts, total, value, onChange, signedIn, on
   const opt = (key, enabled, titleEl, desc) => {
     const on = value === key;
     return (
-      <button key={key} type="button" disabled={!enabled} onClick={() => enabled && onChange(key)} aria-pressed={on}
+      // Not `disabled`: a disabled button swallows clicks on the "Add money →" /
+      // "Sign in to use it →" links inside it. Greyed out + ignores taps instead.
+      <button key={key} type="button" aria-disabled={!enabled} onClick={() => enabled && onChange(key)} aria-pressed={on}
         style={{ display: "flex", gap: 10, alignItems: "flex-start", width: "100%", textAlign: "left", fontFamily: "inherit", cursor: enabled ? "pointer" : "default",
           border: `1.5px solid ${on ? P.orange : P.border}`, background: on ? "#FFF8F0" : "#fff", borderRadius: 12, padding: "11px 12px", marginBottom: 8,
           boxShadow: on ? "0 0 0 3px rgba(232,120,26,.12)" : "none", opacity: enabled ? 1 : 0.62 }}>
