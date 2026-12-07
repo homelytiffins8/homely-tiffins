@@ -4058,11 +4058,14 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           />
         )}
 
-        {/* Reward Points teaser — after every order, once the other pop-ups are closed */}
-        {rewardsOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
+        {/* Reward Points teaser — after every order, once the other pop-ups are closed.
+            Till PAY_POSTER_UNTIL the same-day payment poster shows here instead. */}
+        {rewardsOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (payPosterOn() ? (
+          <PayPosterPopup onClose={() => setRewardsOrderId(null)} />
+        ) : (
           <RewardsPopup live={rewardsLive} minOrder={loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0} onClose={() => setRewardsOrderId(null)}
             onOpen={() => { setRewardsOrderId(null); setStep("homely"); }} />
-        )}
+        ))}
       </div>
     );
   }
