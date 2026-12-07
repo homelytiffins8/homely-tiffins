@@ -95,19 +95,24 @@ export function payStatusOf(o) {
   if (!o) return null;
   if (o.payStatus) return o.payStatus;
   if (o.payMethod === "wallet" || o.payMethod === "free") return "paid";
-  if (o.payMethod === "upi") return "to_check";
+  if (o.payMethod === "upi" || o.payMethod === "cash") return "to_check";
   if (o.payMethod === "later") return "later";
   return null;
 }
-const METHOD_LABEL = { upi: "UPI", wallet: "WALLET", later: "PAY LATER", free: "FREE" };
+const METHOD_LABEL = { upi: "UPI", wallet: "WALLET", later: "PAY LATER", free: "FREE", cash: "CASH" };
 export function PayBadge({ order, style, customer = false }) {
   const st = payStatusOf(order);
   if (!st) return null;
   const m = METHOD_LABEL[order.payMethod] || "";
+  const cash = order.payMethod === "cash";
   const cfg = {
     paid:     { t: `PAID${m && m !== "PAY LATER" ? " · " + m : ""}`, c: P.green, bg: P.greenBg },
-    to_check: customer ? { t: "PAYMENT BEING CHECKED", c: P.amber, bg: P.amberBg } : { t: "PAYMENT TO CHECK", c: P.red, bg: P.redBg },
-    unpaid:   customer ? { t: "PAYMENT NOT RECEIVED", c: P.red, bg: P.redBg } : { t: "NOT RECEIVED · TO COLLECT", c: P.red, bg: P.redBg },
+    to_check: cash
+      ? (customer ? { t: "CASH ON DELIVERY", c: P.amber, bg: P.amberBg } : { t: "COLLECT CASH", c: P.amber, bg: P.amberBg })
+      : customer ? { t: "PAYMENT BEING CHECKED", c: P.amber, bg: P.amberBg } : { t: "PAYMENT TO CHECK", c: P.red, bg: P.redBg },
+    unpaid:   cash
+      ? (customer ? { t: "CASH NOT RECEIVED", c: P.red, bg: P.redBg } : { t: "CASH NOT COLLECTED", c: P.red, bg: P.redBg })
+      : customer ? { t: "PAYMENT NOT RECEIVED", c: P.red, bg: P.redBg } : { t: "NOT RECEIVED · TO COLLECT", c: P.red, bg: P.redBg },
     later:    { t: "PAY LATER", c: P.blue, bg: P.blueBg },
   }[st];
   if (!cfg) return null;
@@ -223,6 +228,7 @@ export function payChoices(info, opts, total, signedIn) {
     laterShown: !!pl.allowed,
     laterOk: !!pl.allowed && total <= plLeft,
     laterInfo: pl,
+    cashOk: info.cash !== false,
   };
 }
 export function defaultPayMethod(info, opts, total, signedIn) {
@@ -277,6 +283,7 @@ export function PaymentChoice({ info, opts, total, value, onChange, signedIn, on
       <div style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: 0.8, textTransform: "uppercase", color: P.inkMid, marginBottom: 8 }}>How will you pay?</div>
       {c.walletOk && opt("wallet", true, <>Homely Wallet {pill(fmtRs(c.walletBal) + " balance", P.green, P.greenBg)}</>, walletDesc)}
       {opt("upi", true, "Pay now with UPI", "GPay, PhonePe, Paytm or any UPI app · or scan our QR")}
+      {c.cashOk && opt("cash", true, "Cash on delivery", <>Pay <b>{fmtRs(total)} in cash</b> when your food arrives. Please keep change ready.</>)}
       {!c.walletOk && opt("wallet", false, <>Homely Wallet {signedIn && opts ? pill(fmtRs(c.walletBal), P.orange, P.orangeBg) : null}</>, walletDesc)}
       {c.laterShown && opt("later", c.laterOk, <>Pay later {pl.reason === "ok" && pill("Allowed for you", P.blue, P.blueBg)}</>, laterDesc)}
     </div>
@@ -286,14 +293,37 @@ export function confirmLabel(method, total) {
   if (method === "wallet") return `✓ Confirm Order · ${fmtRs(total)} from Wallet`;
   if (method === "upi") return `Pay ${fmtRs(total)} & Confirm Order`;
   if (method === "later") return "✓ Confirm Order · Pay later";
+  if (method === "cash") return `✓ Confirm Order · Pay ${fmtRs(total)} cash`;
   return `✓ Confirm Order · ${fmtRs(total)}`;
 }
 
 // Order page: what happened to the payment
-export function OrderPaymentNote({ order, wide, onOpenWallet }) {
+export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi }) {
   const st = payStatusOf(order);
   if (!st) return null;
   const box = { borderRadius: 12, padding: "12px 14px", marginBottom: wide ? 18 : 16, fontSize: wide ? 14 : 13, lineHeight: 1.5 };
+  if (order.payMethod === "cash") {
+    if (order.status === "rejected") return null;
+    if (st === "paid") return (
+      <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
+        <b>✓ Paid in cash.</b> Thank you!
+      </div>
+    );
+    if (st === "unpaid") return (
+      <div style={{ ...box, background: P.redBg, border: "1px solid #F0B8B0", color: P.red }}>
+        <b>We didn't get your cash payment of {fmtRs(order.total)}.</b> It's been added to your account. Please pay it soon, or call us on <a href="tel:8006222000" style={{ color: P.red }}>8006222000</a> if you've already paid.
+      </div>
+    );
+    return (
+      <div style={{ ...box, background: "#FFF8E1", border: "1.5px solid #EFD27A", color: "#5C4600" }}>
+        💵 <b>Cash on delivery: {fmtRs(order.total)}</b><br />
+        Please pay the delivery person when your food arrives. Keep change ready if you can.
+        {onPayByUpi && order.status !== "delivered" && (
+          <div style={{ marginTop: 6, fontSize: wide ? 13 : 12.5 }}>Want to pay by UPI instead? <span role="link" tabIndex={0} onClick={onPayByUpi} onKeyDown={(e) => { if (e.key === "Enter") onPayByUpi(); }} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Pay {fmtRs(order.total)} by UPI</span></div>
+        )}
+      </div>
+    );
+  }
   if (order.status === "rejected") {
     if (order.payMethod === "wallet" && st === "paid") return (
       <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
@@ -495,19 +525,25 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
 
   const live = (orders || []).filter(o => o.status !== "rejected");
   const sum = (f) => live.filter(f).reduce((s, o) => s + (Number(o.total) || 0), 0);
-  const toCheck = (toCheckOrders || live.filter(o => payStatusOf(o) === "to_check"))
+  const waiting = (toCheckOrders || live.filter(o => payStatusOf(o) === "to_check"))
     .slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const toCheck = waiting.filter(o => o.payMethod !== "cash");
+  const toCollect = waiting.filter(o => o.payMethod === "cash");
   const toCheckSum = toCheck.reduce((s, o) => s + (Number(o.total) || 0), 0);
+  const toCollectSum = toCollect.reduce((s, o) => s + (Number(o.total) || 0), 0);
   const pendingTopups = wallet?.pending || [];
   const topupSum = pendingTopups.reduce((s, t) => s + (Number(t.amount) || 0), 0);
-  if (!live.some(o => o.payMethod) && pendingTopups.length === 0 && toCheck.length === 0) return null;
+  if (!live.some(o => o.payMethod) && pendingTopups.length === 0 && waiting.length === 0) return null;
   const todayKey = new Date().toDateString();
   const whenText = (d) => {
     const dt = new Date(d);
     const time = dt.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
     return dt.toDateString() === todayKey ? time : `${dt.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}, ${time}`;
   };
-  const olderCount = toCheck.filter(o => new Date(o.createdAt).toDateString() !== todayKey).length;
+  const isOld = (o) => new Date(o.createdAt).toDateString() !== todayKey;
+  const olderCount = toCheck.filter(isOld).length;
+  const olderCash = toCollect.filter(isOld).length;
+  const statusText = (o) => o.status === "delivered" ? " · delivered" : o.status ? ` · ${o.status}` : "";
 
   const act = async (key, fn) => {
     setErr(""); setBusy(key);
@@ -541,9 +577,10 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
         <span style={{ fontSize: 13, fontWeight: 800, color: C.ink, marginRight: 4 }}>💳 Payments today</span>
         {pill(`Paid ${fmtRs(sum(o => payStatusOf(o) === "paid"))}`, P.green, P.greenBg)}
-        {pill(`To check ${fmtRs(toCheckSum + topupSum)}`, P.orangeDeep, P.orangeBg)}
+        {pill(`UPI to check ${fmtRs(toCheckSum + topupSum)}`, P.orangeDeep, P.orangeBg)}
+        {pill(`Cash to collect ${fmtRs(toCollectSum)}`, "#7A5A00", "#FFF3CD")}
         {pill(`Pay later ${fmtRs(sum(o => payStatusOf(o) === "later"))}`, P.blue, P.blueBg)}
-        {pill(`To collect ${fmtRs(sum(o => payStatusOf(o) === "unpaid"))}`, P.red, P.redBg)}
+        {pill(`Not paid ${fmtRs(sum(o => payStatusOf(o) === "unpaid"))}`, P.red, P.redBg)}
       </div>
       {err && <div style={{ color: C.red, fontSize: 12.5, marginTop: 8 }}>{err}</div>}
       {last && (
@@ -555,9 +592,24 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
             style={{ border: "none", background: "none", color: C.inkMid, fontSize: 14, cursor: "pointer", fontFamily: "inherit", padding: "0 2px" }}>✕</button>
         </div>
       )}
+      {toCollect.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>💵 Collect cash ({toCollect.length})</div>
+          {olderCash > 0 && (
+            <div style={{ fontSize: 12, color: P.red, background: P.redBg, borderRadius: 8, padding: "6px 9px", margin: "6px 0 4px", lineHeight: 1.4 }}>
+              {olderCash} from earlier days still not marked. Please mark {olderCash === 1 ? "it" : "them"}, so unpaid cash shows up in Credit.
+            </div>
+          )}
+          {toCollect.map(o => row(o.id, `${o.customerName || "Customer"} · ${o.tower || ""}-${o.flat || ""}`,
+            `Cash · ${whenText(o.createdAt)}${statusText(o)}`, o.total, [
+              btn("Not collected", () => act(o.id, async () => { await onSetPayment(o.id, "unpaid"); setLast({ id: o.id, label: `${o.customerName || "Order"} ${fmtRs(o.total)} cash not collected: goes to Credit.` }); }), "no", o.id),
+              btn("Collected", () => act(o.id, async () => { await onSetPayment(o.id, "paid"); setLast({ id: o.id, label: `✓ ${o.customerName || "Order"} ${fmtRs(o.total)} cash collected.` }); }), "ok", o.id),
+            ]))}
+        </div>
+      )}
       {(toCheck.length > 0 || pendingTopups.length > 0) && (
         <div style={{ marginTop: 10 }}>
-          <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>Check in your UPI app, then tap</div>
+          <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>📱 UPI: check in your UPI app, then tap</div>
           {olderCount > 0 && (
             <div style={{ fontSize: 12, color: P.red, background: P.redBg, borderRadius: 8, padding: "6px 9px", margin: "6px 0 4px", lineHeight: 1.4 }}>
               {olderCount} from earlier days still not checked. Unchecked orders never show up in Credit, so please clear them.
@@ -579,6 +631,47 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
   );
 }
 
+// "Last payment pending": the customer has an earlier UPI or cash order marked
+// not received / not collected, still owes money, and has ordered again.
+// flags: { [phone]: { due, orders: [{ id, method, total, date, created_at }] } } from staff_payments_to_check.
+export function payFlagFor(flags, order) {
+  if (!flags || !order || order.status === "rejected") return null;
+  const f = flags[order.phone];
+  if (!f) return null;
+  const t = new Date(order.createdAt).getTime();
+  const prior = (f.orders || []).filter(u => u.id !== order.id && new Date(u.created_at).getTime() < t);
+  return prior.length ? { due: Number(f.due) || 0, orders: prior } : null;
+}
+export const PAY_FLAG_RED = "#7A1E1E";
+export function PayPendingBand({ flag, onMarkPaid, style }) {
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  if (!flag) return null;
+  const day = (u) => new Date(u.created_at).toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
+  const mark = async (id) => {
+    setErr(""); setBusy(id);
+    try { await onMarkPaid(id); } catch (e) { setErr(errMsg(e)); }
+    setBusy("");
+  };
+  return (
+    <div style={{ background: PAY_FLAG_RED, color: "#fff", padding: "8px 12px", fontSize: 12.5, lineHeight: 1.4, ...style }}>
+      <div style={{ fontWeight: 800 }}>⚠ LAST PAYMENT PENDING · {fmtRs(flag.due)} due</div>
+      {flag.orders.map(u => (
+        <div key={u.id} style={{ fontSize: 11.5, opacity: 0.92, marginTop: 1 }}>
+          {u.method === "cash" ? "Cash" : "UPI"} {fmtRs(u.total)} {u.method === "cash" ? "not collected" : "not received"} ({day(u)})
+          {onMarkPaid && (
+            <button type="button" disabled={!!busy} onClick={() => mark(u.id)}
+              style={{ border: "none", background: "none", color: "#FFD08A", fontWeight: 800, fontSize: 11.5, textDecoration: "underline", cursor: busy ? "wait" : "pointer", fontFamily: "inherit", padding: 0, marginLeft: 8 }}>
+              {busy === u.id ? "…" : "Mark paid"}
+            </button>
+          )}
+        </div>
+      ))}
+      {err && <div style={{ fontSize: 11.5, color: "#FFD0D0", marginTop: 3 }}>{err}</div>}
+    </div>
+  );
+}
+
 // Order card: badge + buttons
 export function OrderCardPayment({ order, onSetPayment }) {
   const [busy, setBusy] = useState(false);
@@ -593,6 +686,29 @@ export function OrderCardPayment({ order, onSetPayment }) {
     setBusy(false);
   };
   const canMark = order.payMethod !== "wallet" && order.payMethod !== "free" && order.status !== "rejected";
+  if (order.payMethod === "cash" && canMark) {
+    // Cash: "Collect cash" stays until someone taps Collected / Not collected (Undo goes back).
+    const big = (label, s, tone) => (
+      <button type="button" disabled={busy} onClick={() => run(s)}
+        style={{ flex: 1, border: tone === "ok" ? "none" : "1.5px solid #E9B4AE", background: tone === "ok" ? P.green : "#fff", color: tone === "ok" ? "#fff" : P.red, borderRadius: 9, padding: "9px 6px", fontWeight: 800, fontSize: 13, cursor: busy ? "wait" : "pointer", fontFamily: "inherit" }}>{label}</button>
+    );
+    const undo = (
+      <button type="button" disabled={busy} onClick={() => run("to_check", true)}
+        style={{ float: "right", border: "none", background: "none", color: P.inkMid, fontWeight: 800, fontSize: 12, textDecoration: "underline", cursor: busy ? "wait" : "pointer", fontFamily: "inherit", padding: 0, marginLeft: 8 }}>Undo</button>
+    );
+    const wrap = (bg, border, color, children) => (
+      <div style={{ background: bg, border, color, borderRadius: 10, padding: "9px 10px", fontSize: 12.5, marginBottom: 10 }}>
+        {children}
+        {err && <div style={{ fontSize: 11.5, color: P.red, marginTop: 6 }}>{err}</div>}
+      </div>
+    );
+    if (st === "paid") return wrap(P.greenBg, "none", P.green, <>{undo}<b>💵 Cash {fmtRs(order.total)} collected</b></>);
+    if (st === "unpaid") return wrap(P.redBg, "none", P.red, <>{undo}<b>💵 Cash not collected · {fmtRs(order.total)} {order.status === "delivered" ? "moved to Credit" : "goes to Credit on delivery"}</b></>);
+    return wrap("#FFF8E1", "1.5px solid #EFD27A", "#5C4600", <>
+      💵 <b>Collect {fmtRs(order.total)} cash</b>
+      <div style={{ display: "flex", gap: 6, marginTop: 8 }}>{big("✓ Collected", "paid", "ok")}{big("✗ Not collected", "unpaid", "no")}</div>
+    </>);
+  }
   const b = (label, s, tone) => (
     <button type="button" disabled={busy} onClick={() => run(s)}
       style={{ border: tone === "ok" ? "none" : "1.5px solid #F0B8B0", background: tone === "ok" ? P.green : "#fff", color: tone === "ok" ? "#fff" : P.red, borderRadius: 8, padding: "5px 10px", fontWeight: 800, fontSize: 11.5, cursor: busy ? "wait" : "pointer", fontFamily: "inherit" }}>{label}</button>
@@ -710,7 +826,7 @@ export function OwnerPaymentsCenter({ supabase, C }) {
       </div>
 
       <div style={h}>👛 Homely Wallets</div>
-      <div style={sub}>Customers' prepaid balances. Top-ups waiting for a check also show on the Orders tab.</div>
+      <div style={sub}>Customers' prepaid balances. Top-ups waiting for a check also show in the list above.</div>
       <div className="ht-card" style={{ padding: "4px 14px" }}>
         {(wallet?.pending || []).map(t => (
           <div key={t.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "9px 0", borderBottom: `1px solid ${C.border}`, fontSize: 13 }}>

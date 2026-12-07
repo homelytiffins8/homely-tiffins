@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
 import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
 import { LoyaltyCenter } from "./LoyaltyCenter";
-import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter } from "./Payments";
+import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED } from "./Payments";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -1458,10 +1458,10 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const pickPayMethod = (m) => { payPicked.current = true; setPayMethod(m); };
   useEffect(() => {
     if (!payOn) return;
-    const ok = payMethod === "upi" || (payMethod === "wallet" && choices?.walletOk) || (payMethod === "later" && choices?.laterOk);
+    const ok = payMethod === "upi" || (payMethod === "wallet" && choices?.walletOk) || (payMethod === "later" && choices?.laterOk) || (payMethod === "cash" && choices?.cashOk);
     const def = defaultPayMethod(payInfo, payOpts, finalTotal, signedInHere);
     if (!ok || (!payPicked.current && def && def !== payMethod)) setPayMethod(def);
-  }, [payOn, payOpts, finalTotal, signedInHere, choices?.walletOk, choices?.laterOk]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [payOn, payOpts, finalTotal, signedInHere, choices?.walletOk, choices?.laterOk, choices?.cashOk]); // eslint-disable-line react-hooks/exhaustive-deps
   const payLoading = !payInfo; // settings not loaded yet (a moment after opening)
   // Under the minimum that earns points: how far off, and a way back to the menu.
   const earnLine = earnShort > 0 && (
@@ -3342,6 +3342,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const account = useCustomerAccount(supabase);
   // Same-day payments: settings (UPI ID, start date, top-ups) + which My Homely page to open
   const payInfo = usePaymentsInfo(supabase);
+  const [cashToUpi, setCashToUpi] = useState(null); // cash order the customer is paying by UPI instead
   const [homelyView, setHomelyView] = useState(null);
   const [homelyBackToMenu, setHomelyBackToMenu] = useState(false); // opened from checkout: back keeps the cart on the menu
   const openWallet = (fromCheckout = false) => { setShowModal(false); setHomelyView("wallet"); setHomelyBackToMenu(fromCheckout === true); setStep("homely"); };
@@ -3951,7 +3952,21 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             <OrderTracker status={live.status} horizontal={isDesktop} />
           </div>
 
-          {<OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null} />}
+          {<OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null}
+            onPayByUpi={payInfo?.enabled && payInfo?.upiId ? () => setCashToUpi(live) : null} />}
+          {cashToUpi && cashToUpi.id === live.id && (
+            <UpiPayScreen info={payInfo} amount={cashToUpi.total} refCode={orderPayRef(cashToUpi.id)} title="Homely Tiffins order" wide={isDesktop}
+              cancelLabel="← Pay in cash instead"
+              onPaid={async () => {
+                const { data, error } = await supabase.rpc("order_pay_by_upi", { p_order_id: cashToUpi.id, p_phone: cashToUpi.phone });
+                if (error) throw error;
+                const patch = o => o.id === cashToUpi.id ? { ...o, ...(data || {}) } : o;
+                setMyOrders(prev => prev.map(patch));
+                setActiveOrder(prev => prev ? patch(prev) : prev);
+                setCashToUpi(null);
+              }}
+              onCancel={() => setCashToUpi(null)} />
+          )}
 
           {stuckPending && (
             <div className="ht-card slide-in" style={{
@@ -6265,7 +6280,8 @@ function printKOT(order) {
   w.document.close();
 }
 
-function OrderCard({ order, onAdvance, onReject, onSetPayment, now }) {
+function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, onMarkOldPaid }) {
+  const payFlag = payFlagFor(payFlags, order);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const next = STATUS_FLOW[order.status];
   const canReject = order.status === "pending" || order.status === "preparing" || order.status === "ready" || order.status === "dispatched";
@@ -6294,7 +6310,10 @@ function OrderCard({ order, onAdvance, onReject, onSetPayment, now }) {
       marginBottom: 12,
       borderColor: cardBorder,
       background: cardBg,
+      // Last payment pending (earlier UPI/cash order unpaid, ordered again): dark-red border + band
+      ...(payFlag ? { border: `2.5px solid ${PAY_FLAG_RED}`, background: "#FBEDED", overflow: "hidden" } : null),
     }}>
+      {payFlag && <PayPendingBand flag={payFlag} onMarkPaid={onMarkOldPaid} style={{ margin: "-18px -18px 14px" }} />}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 10 }}>
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 2, flexWrap: "wrap" }}>
@@ -6441,7 +6460,7 @@ function OrderCard({ order, onAdvance, onReject, onSetPayment, now }) {
 // ─────────────────────────────────────────────
 // ORDER DASHBOARD (backend)
 // ─────────────────────────────────────────────
-function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment }) {
+function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment, payFlags, onMarkOldPaid }) {
   const [selectedStatus, setSelectedStatus] = useState(null);
 
   // ── Shared 30-second ticker for live order timers ──
@@ -6538,7 +6557,7 @@ function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment }) {
               <p style={{ fontSize: 13 }}>No {selectedConfig.label.toLowerCase()} orders</p>
             </div>
           ) : (
-            filteredOrders.map(o => <OrderCard key={o.id} order={o} onAdvance={onAdvance} onReject={onReject} onSetPayment={onSetPayment} now={now} />)
+            filteredOrders.map(o => <OrderCard key={o.id} order={o} onAdvance={onAdvance} onReject={onReject} onSetPayment={onSetPayment} now={now} payFlags={payFlags} onMarkOldPaid={onMarkOldPaid} />)
           )}
         </div>
       )}
@@ -9063,11 +9082,18 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
   // Same-day payments: UPI orders still waiting for a check (any day) + Wallet
   // top-ups waiting. An unchecked UPI order never becomes a due, so it stays on
   // the Payments tab, with a red count on the tab, until someone taps a button.
-  const [payCheck, setPayCheck] = useState({ orders: [], topups: 0 });
+  // Also brings "flags": customers with an earlier UPI/cash order not paid (moved to
+  // Credit) and money still due — their new orders get the dark-red band.
+  const [payCheck, setPayCheck] = useState({ orders: [], topups: 0, flags: [] });
   const loadPayCheck = useCallback(async () => {
     const { data, error } = await supabase.rpc("staff_payments_to_check");
-    if (!error && data) setPayCheck({ orders: (data.orders || []).map(rowToOrder), topups: Number(data.topups) || 0 });
+    if (!error && data) setPayCheck({ orders: (data.orders || []).map(rowToOrder), topups: Number(data.topups) || 0, flags: data.flags || [] });
   }, []);
+  const payFlags = useMemo(() => {
+    const m = {};
+    (payCheck.flags || []).forEach(f => { if (f && f.phone) m[f.phone] = f; });
+    return m;
+  }, [payCheck.flags]);
   useEffect(() => {
     loadPayCheck();
     const t = setInterval(() => { if (!document.hidden) loadPayCheck(); }, 60000);
@@ -9086,7 +9112,9 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
   const setPayment = useCallback(async (orderId, status) => {
     await onSetPayment(orderId, status);
     setPayCheck(prev => ({ ...prev, orders: prev.orders.map(o => o.id === orderId ? { ...o, payStatus: status } : o) }));
-  }, [onSetPayment]);
+    loadPayCheck(); // flags change when an order becomes (un)paid
+  }, [onSetPayment, loadPayCheck]);
+  const markOldPaid = useCallback((orderId) => setPayment(orderId, "paid"), [setPayment]);
 
   const pendingCount = dashboardOrders.filter(o => o.status === "pending").length;
   const creditAlert = credit.filter(c => c.balance > 0).length;
@@ -9212,7 +9240,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
         ))}
       </div>
       <div style={{ maxWidth: 680, margin: "0 auto", padding: "0 16px 40px" }}>
-        {tab === "orders"    && <OrderDashboard todayOrders={dashboardOrders} onAdvance={onAdvanceOrder} onReject={onRejectOrder} onSetPayment={setPayment} />}
+        {tab === "orders"    && <OrderDashboard todayOrders={dashboardOrders} onAdvance={onAdvanceOrder} onReject={onRejectOrder} onSetPayment={setPayment} payFlags={payFlags} onMarkOldPaid={markOldPaid} />}
         {tab === "batches"   && <BatchBoard orders={dashboardOrders} onAdvanceMany={onAdvanceOrders} />}{/* TEMP-BATCH-BOARD */}
         {tab === "menu"      && <MenuEditor menu={menu} onSave={onSaveMenu} />}
         {tab === "plans"     && <PlanMenuEditor planConfig={planConfig} onSave={onSavePlanConfig} />}
