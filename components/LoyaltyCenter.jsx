@@ -49,7 +49,25 @@ export function LoyaltyCenter({ supabase, C = DEFAULT_C }) {
   }, [supabase]);
   useEffect(() => { load(); }, [load]);
 
-  const card = { background: C.white, border: `1px solid ${C.border}`, borderRadius: 12, padding: 16, marginBottom: 12 };
+  // The list above only holds customers with points; while searching, also look
+  // through every customer so 0-point (guest) customers can be found too.
+  const [allResults, setAllResults] = useState(null);
+  const [searching, setSearching] = useState(false);
+  useEffect(() => {
+    const q = search.trim();
+    if (q.length < 2) { setAllResults(null); setSearching(false); return; }
+    let stale = false;
+    setSearching(true);
+    const t = setTimeout(() => {
+      callRpc(supabase, "staff_loyalty_search", { p_q: q })
+        .then(r => { if (!stale) setAllResults(r || []); })
+        .catch(() => { if (!stale) setAllResults([]); })
+        .finally(() => { if (!stale) setSearching(false); });
+    }, 300);
+    return () => { stale = true; clearTimeout(t); };
+  }, [supabase, search, data]);
+
+  const card ={ background: C.white, border: `1px solid ${C.border}`, borderRadius: 12, padding: 16, marginBottom: 12 };
   const label = { fontSize: 12, fontWeight: 700, color: C.inkMid, display: "block", marginBottom: 4 };
   const input = { width: "100%", boxSizing: "border-box", border: `1px solid ${C.border}`, borderRadius: 8, padding: "8px 10px", fontSize: 14, fontFamily: "inherit", color: C.ink, background: C.white };
   const num = (v) => (v === "" || v === null || v === undefined ? "" : Number(v));
@@ -86,10 +104,11 @@ export function LoyaltyCenter({ supabase, C = DEFAULT_C }) {
 
   const sidesOnly = (cfg.redeemOn || "any") === "sides";
   const t = data.totals || {};
-  const customers = (data.customers || []).filter(c => {
-    const q = search.trim().toLowerCase();
-    return !q || (c.name || "").toLowerCase().includes(q) || (c.phone || "").includes(q) || `${c.tower} ${c.flat}`.toLowerCase().includes(q);
-  });
+  const q = search.trim().toLowerCase();
+  const withPoints = (data.customers || []).filter(c =>
+    !q || (c.name || "").toLowerCase().includes(q) || (c.phone || "").includes(q) || `${c.tower} ${c.flat}`.toLowerCase().includes(q));
+  const shown = new Set(withPoints.map(c => c.phone));
+  const customers = q && allResults ? [...withPoints, ...allResults.filter(c => !shown.has(c.phone))] : withPoints;
 
   return (
     <div style={{ paddingTop: 16 }}>
@@ -236,7 +255,9 @@ export function LoyaltyCenter({ supabase, C = DEFAULT_C }) {
         </div>
         <AdjustForm supabase={supabase} C={C} input={input} label={label} onDone={load} />
         {customers.length === 0 ? (
-          <div style={{ fontSize: 13, color: C.inkMid, padding: "10px 0" }}>No points or rewards yet.</div>
+          <div style={{ fontSize: 13, color: C.inkMid, padding: "10px 0" }}>
+            {!q ? "No points or rewards yet." : searching ? "Searching all customers…" : `No customer found for “${search.trim()}”.`}
+          </div>
         ) : customers.map(c => (
           <div key={c.phone} style={{ borderTop: `1px solid ${C.border}` }}>
             <button onClick={() => setOpenPhone(p => p === c.phone ? null : c.phone)} style={{ width: "100%", display: "flex", alignItems: "center", gap: 10, padding: "10px 0", border: "none", background: "none", cursor: "pointer", textAlign: "left", fontFamily: "inherit" }}>
@@ -245,7 +266,14 @@ export function LoyaltyCenter({ supabase, C = DEFAULT_C }) {
                 <div style={{ fontSize: 12, color: C.inkMid }}>{c.phone}{c.tower ? ` · ${c.tower}` : ""}{c.flat ? ` · ${c.flat}` : ""}</div>
               </div>
               {c.vouchers > 0 && <span style={{ fontSize: 11, fontWeight: 800, color: "#6A1B9A" }}>🍱 {c.vouchers}</span>}
-              <div style={{ fontWeight: 800, fontSize: 15, color: C.saffron, minWidth: 60, textAlign: "right" }}>{c.balance} pts</div>
+              <div style={{ minWidth: 60, textAlign: "right" }}>
+                <div style={{ fontWeight: 800, fontSize: 15, color: c.balance ? C.saffron : C.inkMid }}>{c.balance} pts</div>
+                {!c.balance && !c.vouchers && (
+                  <div style={{ fontSize: 10.5, fontWeight: 700, color: C.inkMid }}>
+                    {c.hasAccount ? "no points yet" : "not signed in"}{c.orders ? ` · ${c.orders} orders` : ""}
+                  </div>
+                )}
+              </div>
             </button>
             {openPhone === c.phone && <CustomerHistory supabase={supabase} C={C} phone={c.phone} onChanged={load} />}
           </div>
