@@ -3121,14 +3121,14 @@ function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
 
 // ─────────────────────────────────────────────
 // SAME-DAY PAYMENT POSTER — "credit is closing" notice
-// public/pay-popup.jpg (with ✕ and "Got it" drawn in) opens once a day on the
-// home page; public/pay-banner.jpg (no button) sits on the home page above
+// public/pay-popup-2.jpg (with ✕ and "Got it" drawn in) opens once a day on the
+// home page; public/pay-banner-2.jpg (no button) sits on the home page above
 // Reward Points. Both disappear on their own after PAY_POSTER_UNTIL (IST).
-// Art source: homely web app data\payment-poster-mockup\poster.html.
+// Art source: homely web app data\payment-poster-mockup\poster2.html (old art: poster.html, pay-popup.jpg / pay-banner.jpg).
 // Doesn't need the payments backend, so it can run on production before it.
 // ─────────────────────────────────────────────
-const PAY_POSTER_UNTIL = "2026-12-13";
-const PAY_POSTER_ALT = "Starting Monday, 14 December: pay the same day, the easy way. Credit (pay later) is closing next week. From 14 Dec, please pay for each order on the same day. 3 easy ways to pay: UPI (scan the QR or tap to pay with any UPI app at checkout), Homely Wallet (add ₹1,000 get ₹20 extra, add ₹2,000 get ₹50 extra), or cash on delivery.";
+const PAY_POSTER_UNTIL = "2026-12-20"; // 14 Dec: art changed to "online payment in a few more days" (gateway verification delayed)
+const PAY_POSTER_ALT = "A small update: online payment in a few more days. Payment gateway verification is delayed. Till then, order as usual. Pay later (credit) continues for a few more days. Coming soon, 3 easy ways to pay: UPI (pay with any UPI app right at checkout), Homely Wallet (add ₹1,000 get ₹20 extra, add ₹2,000 get ₹50 extra), or cash on delivery. Thank you for your patience.";
 const PAY_POSTER_SEEN_KEY = "htPayPosterSeen"; // IST date the pop-up was last shown on this device
 const payPosterOn = () => todayStr() <= PAY_POSTER_UNTIL;
 function payPopupDue() {
@@ -3154,7 +3154,7 @@ function PayPosterPopup({ onClose }) {
       onClick={e => { if (e.target === e.currentTarget) onClose(); }}
       style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
       <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
-        <img src="/pay-popup.jpg" alt={PAY_POSTER_ALT} width={720} height={1004}
+        <img src="/pay-popup-2.jpg" alt={PAY_POSTER_ALT} width={720} height={1004}
           style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
         <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
         <button type="button" aria-label="Got it" onClick={onClose} style={{ ...hit, left: "5%", right: "5%", top: "89.5%", height: "6.5%" }} />
@@ -4970,7 +4970,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
       {/* Same-day payment poster (till PAY_POSTER_UNTIL), above Reward Points */}
       {payPosterOn() && (
         <div style={isDesktop ? { maxWidth: 480, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
-          <img src="/pay-banner.jpg" alt={PAY_POSTER_ALT} width={720} height={932} loading="lazy"
+          <img src="/pay-banner-2.jpg" alt={PAY_POSTER_ALT} width={720} height={932} loading="lazy"
             style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.6%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }} />
         </div>
       )}
