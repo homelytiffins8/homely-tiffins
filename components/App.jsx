@@ -5381,9 +5381,20 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         </div>
       )}
 
+      {/* ═══════ POLICY LINKS (needed for the Razorpay website check) ═══════ */}
+      <nav aria-label="Policies" style={{
+        maxWidth: 420, margin: "36px auto 0", padding: "0 14px",
+        display: "flex", flexWrap: "wrap", justifyContent: "center", gap: "4px 14px",
+        fontFamily: "'Nunito', sans-serif", fontSize: 12, fontWeight: 700,
+      }}>
+        {[["terms", "Terms"], ["privacy", "Privacy"], ["refunds", "Refunds & Cancellation"], ["delivery", "Delivery"], ["contact", "Contact Us"]].map(([s, label]) => (
+          <a key={s} href={`/${s}`} style={{ color: HC.brown, opacity: 0.75, textDecoration: "underline" }}>{label}</a>
+        ))}
+      </nav>
+
       {/* ═══════ OWNER LOGIN — discreet footer button ═══════ */}
       <div style={{
-        maxWidth: 420, margin: "36px auto 0", padding: "0 14px 30px",
+        maxWidth: 420, margin: "16px auto 0", padding: "0 14px 30px",
         display: "flex", justifyContent: "center",
       }}>
         <button
