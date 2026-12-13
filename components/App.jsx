@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
 import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
 import { LoyaltyCenter } from "./LoyaltyCenter";
-import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED } from "./Payments";
+import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED, isOnlineGateway, payOnline, verifyOnline, RZP_CANCELLED } from "./Payments";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -1354,6 +1354,8 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const [payOpts] = usePaymentOptions(supabase, account?.phone || "guest");
   const [payMethod, setPayMethod] = useState(null);
   const [upiOrder, setUpiOrder] = useState(null); // order waiting on the UPI screen
+  const [rzpBusy, setRzpBusy] = useState(false); // Razorpay payment screen open
+  const [rzpErr, setRzpErr] = useState("");
   const prof = account?.profile || null;
   const [form, setForm] = useState({
     name: prof?.name || "", phone: account?.phone || "", tower: prof?.tower || "", flat: prof?.flat || "",
@@ -1536,6 +1538,14 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
       if (finalTotal <= 0) order.payMethod = "free";
       else {
         order.payMethod = payMethod || "upi";
+        if (order.payMethod === "upi" && isOnlineGateway(payInfo)) {
+          // Razorpay: pay first; once paid, place the order and the server marks it paid.
+          setRzpErr(""); setRzpBusy(true);
+          payOnline(supabase, { kind: "order", htId: order.id, amount: order.total, name: order.customerName, phone: order.phone, description: "Homely Tiffins order" })
+            .then(resp => { setRzpBusy(false); order.payRef = resp.razorpay_payment_id; onConfirm(order, resp); })
+            .catch(e => { setRzpBusy(false); if (e.code !== RZP_CANCELLED) setRzpErr(e.message || "Payment didn't go through. Please try again."); });
+          return;
+        }
         if (order.payMethod === "upi") {
           // Pay first, then "I've paid" places the order (status: payment to check).
           order.payRef = orderPayRef(order.id);
@@ -1797,8 +1807,9 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
           <PaymentChoice info={payInfo} opts={payOpts} total={finalTotal} value={payMethod} onChange={pickPayMethod}
             signedIn={signedInHere} onSignIn={account?.signedIn ? null : onSignIn} onTopUp={account?.signedIn ? onTopUp : null} />
         )}
-        <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: wide ? 18 : 24, opacity: payLoading ? 0.6 : 1 }} disabled={payLoading} onClick={handleConfirm}>
-          {payLoading ? "Loading…" : payOn && finalTotal > 0 ? confirmLabel(payMethod || "upi", finalTotal) : `✓ Confirm Order · ₹${finalTotal}`}
+        {rzpErr && <div role="alert" style={{ marginTop: 14, background: "#FDEAEA", color: "#C0392B", borderRadius: 10, padding: "9px 11px", fontSize: 13, fontWeight: 600, lineHeight: 1.4 }}>{rzpErr}</div>}
+        <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: rzpErr ? 10 : wide ? 18 : 24, opacity: payLoading || rzpBusy ? 0.6 : 1 }} disabled={payLoading || rzpBusy} onClick={handleConfirm}>
+          {payLoading ? "Loading…" : rzpBusy ? "Opening payment…" : payOn && finalTotal > 0 ? confirmLabel(payMethod || "upi", finalTotal) : `✓ Confirm Order · ₹${finalTotal}`}
         </button>
         {upiOrder && (
           <UpiPayScreen info={payInfo} amount={upiOrder.total} refCode={upiOrder.payRef} title="Homely Tiffins order" wide={wide}
@@ -3799,17 +3810,30 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const reorderMeal = reorder && reorder.meals.length ? reorder.meals[0] : null;
   const finishReorderMeal = () => setReorder(r => r ? { ...r, meals: r.meals.slice(1) } : r);
 
-  const handleConfirmOrder = async (order) => {
+  // rzp: Razorpay's { razorpay_payment_id, razorpay_order_id, razorpay_signature } when paid online.
+  const handleConfirmOrder = async (order, rzp) => {
     setShowModal(false);
     const res = await onPlaceOrder(order);
     if (res && res.ok === false) {
+      // Paid online but the order wasn't saved: the server refunds the payment.
+      let refundNote = "";
+      if (rzp) {
+        try {
+          const v = await verifyOnline(supabase, rzp, true);
+          refundNote = v.status === "refunded"
+            ? `\n\nYour payment of ₹${order.total} has been refunded. It reaches your account in 5–7 working days.`
+            : "\n\nYour online payment will be refunded automatically. Questions? Call 8006222000.";
+        } catch {
+          refundNote = "\n\nYour online payment will be refunded automatically within 15 minutes. Questions? Call 8006222000.";
+        }
+      }
       // Order was not saved — keep the cart so nothing is lost.
-      window.alert(
+      window.alert((
         res.reason === "kitchen_closed" ? "Sorry, the kitchen is closed right now and is not accepting orders. Your order was NOT placed."
         : res.reason === "kitchen_paused" ? "Sorry, orders are paused for a few minutes because of many orders. Your order was NOT placed, but your cart is saved — please try again when the timer ends."
         : res.reason === "unavailable" ? `Sorry, something in your cart is no longer available${res.detail && !/PLANS_NOT_AVAILABLE/.test(res.detail) ? ` (${res.detail})` : ""}. The menu has been refreshed — please review your cart. Your order was NOT placed.`
         : res.reason === "invalid" ? `Your order could not be placed: ${res.detail || "please check your details"}.`
-        : "Sorry, your order could not be placed. Please check your connection and try again.");
+        : "Sorry, your order could not be placed. Please check your connection and try again.") + refundNote);
       if (res.reason === "kitchen_closed" || res.reason === "kitchen_paused") setStep("home");
       return;
     }
@@ -3818,7 +3842,16 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     // Which meals were ordered is read from the saved order on the server.
     trackEvent("order_placed", { orderId: order.id, props: { order_id: order.id, total: order.total } }, `order:${order.id}`);
     if (account.signedIn) setTimeout(() => account.refresh(), 1500); // points / vouchers used
-    setActiveOrder((res && res.order) || order);
+    let placed = (res && res.order) || order;
+    if (rzp) {
+      // The server checks the payment with Razorpay and marks the order paid.
+      // If this call is lost, the staff dashboard's 3-minute check does it instead.
+      try {
+        const v = await verifyOnline(supabase, rzp);
+        if (v.status === "paid") placed = { ...placed, payMethod: "upi", payStatus: "paid", payRef: rzp.razorpay_payment_id };
+      } catch (e) { console.warn("[razorpay verify]", e.message); }
+    }
+    setActiveOrder(placed);
     setStep("track");
     setCart({});
     setPlanCartMeta({});
@@ -4003,7 +4036,23 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           </div>
 
           {<OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null}
-            onPayByUpi={payInfo?.enabled && payInfo?.upiId ? () => setCashToUpi(live) : null} />}
+            online={isOnlineGateway(payInfo)}
+            onPayByUpi={isOnlineGateway(payInfo) ? async () => {
+              // Razorpay: pay this cash order online; the server marks it paid.
+              try {
+                const resp = await payOnline(supabase, { kind: "order", htId: live.id, amount: live.total, name: live.customerName, phone: live.phone, description: "Homely Tiffins order" });
+                const v = await verifyOnline(supabase, resp);
+                if (v.status === "paid") {
+                  const patch = o => o.id === live.id ? { ...o, payMethod: "upi", payStatus: "paid", payRef: resp.razorpay_payment_id } : o;
+                  setMyOrders(prev => prev.map(patch));
+                  setActiveOrder(prev => prev ? patch(prev) : prev);
+                } else if (v.status === "refunded") {
+                  window.alert(`This order didn't need the payment, so your ₹${v.amount || live.total} has been refunded (5–7 working days).`);
+                }
+              } catch (e) {
+                if (e.code !== RZP_CANCELLED) window.alert(e.message || "Payment didn't go through. Please try again.");
+              }
+            } : payInfo?.enabled && payInfo?.upiId ? () => setCashToUpi(live) : null} />}
           {cashToUpi && cashToUpi.id === live.id && (
             <UpiPayScreen info={payInfo} amount={cashToUpi.total} refCode={orderPayRef(cashToUpi.id)} title="Homely Tiffins order" wide={isDesktop}
               cancelLabel="← Pay in cash instead"

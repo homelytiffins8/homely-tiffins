@@ -89,6 +89,65 @@ export function upiLinks({ upiId, payeeName, amount, note }) {
   };
 }
 
+// ─────────────────────────────────────────────
+// RAZORPAY (14 Dec 2026): when payments config has gateway "razorpay", "Pay now"
+// opens Razorpay Checkout. The server (/api/razorpay) creates the Razorpay order,
+// checks the payment and marks the order paid / credits the Wallet.
+// ─────────────────────────────────────────────
+export const isOnlineGateway = (info) => info?.gateway === "razorpay";
+export const RZP_CANCELLED = "RZP_CANCELLED";
+let rzpScript = null;
+function loadRazorpay() {
+  if (typeof window !== "undefined" && window.Razorpay) return Promise.resolve();
+  if (!rzpScript) {
+    rzpScript = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://checkout.razorpay.com/v1/checkout.js";
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => { rzpScript = null; reject(new Error("Couldn't open the payment screen. Please check your internet and try again.")); };
+      document.body.appendChild(s);
+    });
+  }
+  return rzpScript;
+}
+async function rzpApi(supabase, body) {
+  let token = null;
+  try { const { data } = await supabase.auth.getSession(); token = data?.session?.access_token || null; } catch { /* guest */ }
+  let res;
+  try {
+    res = await fetch("/api/razorpay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+  } catch { throw new Error("No internet connection. Please try again."); }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) throw new Error(data.error || "Payment server error. Please try again.");
+  return data;
+}
+// Opens Razorpay; resolves with { razorpay_payment_id, razorpay_order_id, razorpay_signature }
+// once paid, rejects with code RZP_CANCELLED if the customer closes it.
+export async function payOnline(supabase, { kind, htId, amount, name, phone, description }) {
+  const [, o] = await Promise.all([loadRazorpay(), rzpApi(supabase, { action: "create", kind, htId, amount })]);
+  return new Promise((resolve, reject) => {
+    const rp = new window.Razorpay({
+      key: o.keyId, order_id: o.orderId, amount: o.amount, currency: o.currency || "INR",
+      name: "Homely Tiffins", description: description || "Homely Tiffins",
+      image: `${window.location.origin}/logo.png`,
+      prefill: { name: name || "", contact: phone || "" },
+      theme: { color: "#E8781A" },
+      handler: (resp) => resolve(resp),
+      modal: { ondismiss: () => reject(Object.assign(new Error("Payment cancelled"), { code: RZP_CANCELLED })) },
+    });
+    rp.open();
+  });
+}
+// After paying: the server checks the payment. placeFailed = the order couldn't be placed → refund.
+export const verifyOnline = (supabase, resp, placeFailed = false) => rzpApi(supabase, { action: "verify", ...resp, placeFailed });
+export const reconcileOnline = (supabase) => rzpApi(supabase, { action: "reconcile" });
+const paidOnline = (o) => o?.payMethod === "upi" && /^pay_/.test(o?.payRef || "");
+
 // What an order's payment looks like, also for orders placed a moment ago
 // (the customer can't read the orders table, so derive it from payMethod).
 export function payStatusOf(o) {
@@ -103,7 +162,7 @@ const METHOD_LABEL = { upi: "UPI", wallet: "WALLET", later: "PAY LATER", free: "
 export function PayBadge({ order, style, customer = false }) {
   const st = payStatusOf(order);
   if (!st) return null;
-  const m = METHOD_LABEL[order.payMethod] || "";
+  const m = paidOnline(order) ? "ONLINE" : METHOD_LABEL[order.payMethod] || "";
   const cash = order.payMethod === "cash";
   const cfg = {
     paid:     { t: `PAID${m && m !== "PAY LATER" ? " · " + m : ""}`, c: P.green, bg: P.greenBg },
@@ -284,7 +343,9 @@ export function PaymentChoice({ info, opts, total, value, onChange, signedIn, on
     <div style={{ marginTop: 16 }}>
       <div style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: 0.8, textTransform: "uppercase", color: P.inkMid, marginBottom: 8 }}>How will you pay?</div>
       {c.walletOk && opt("wallet", true, <>Homely Wallet {pill(fmtRs(c.walletBal) + " balance", P.green, P.greenBg)}</>, walletDesc)}
-      {opt("upi", true, "Pay now with UPI", "GPay, PhonePe, Paytm or any UPI app · or scan our QR")}
+      {isOnlineGateway(info)
+        ? opt("upi", true, "Pay online now", "UPI (GPay, PhonePe, Paytm…), cards or net banking · secure payment by Razorpay")
+        : opt("upi", true, "Pay now with UPI", "GPay, PhonePe, Paytm or any UPI app · or scan our QR")}
       {c.cashOk && opt("cash", true, "Cash on delivery", <>Pay <b>{fmtRs(total)} in cash</b> when your food arrives. Please keep change ready.</>)}
       {!c.walletOk && opt("wallet", false, <>Homely Wallet {signedIn && opts ? pill(fmtRs(c.walletBal), P.orange, P.orangeBg) : null}</>, walletDesc)}
       {c.laterShown && opt("later", c.laterOk, <>Pay later {pl.reason === "ok" && pill("Allowed for you", P.blue, P.blueBg)}</>, laterDesc)}
@@ -300,7 +361,7 @@ export function confirmLabel(method, total) {
 }
 
 // Order page: what happened to the payment
-export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi }) {
+export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi, online = false }) {
   const st = payStatusOf(order);
   if (!st) return null;
   const box = { borderRadius: 12, padding: "12px 14px", marginBottom: wide ? 18 : 16, fontSize: wide ? 14 : 13, lineHeight: 1.5 };
@@ -321,7 +382,7 @@ export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi }) {
         💵 <b>Cash on delivery: {fmtRs(order.total)}</b><br />
         Please pay the delivery person when your food arrives. Keep change ready if you can.
         {onPayByUpi && order.status !== "delivered" && (
-          <div style={{ marginTop: 6, fontSize: wide ? 13 : 12.5 }}>Want to pay by UPI instead? <span role="link" tabIndex={0} onClick={onPayByUpi} onKeyDown={(e) => { if (e.key === "Enter") onPayByUpi(); }} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Pay {fmtRs(order.total)} by UPI</span></div>
+          <div style={{ marginTop: 6, fontSize: wide ? 13 : 12.5 }}>{online ? "Want to pay online instead? " : "Want to pay by UPI instead? "}<span role="link" tabIndex={0} onClick={onPayByUpi} onKeyDown={(e) => { if (e.key === "Enter") onPayByUpi(); }} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Pay {fmtRs(order.total)} {online ? "online" : "by UPI"}</span></div>
         )}
       </div>
     );
@@ -330,6 +391,11 @@ export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi }) {
     if (order.payMethod === "wallet" && st === "paid") return (
       <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
         <b>{fmtRs(order.total)} is back in your Homely Wallet.</b> You can use it on your next order.
+      </div>
+    );
+    if (paidOnline(order) && st === "paid") return (
+      <div style={{ ...box, background: P.amberBg, border: "1px solid #F3D98B", color: P.amber }}>
+        <b>Your {fmtRs(order.total)} is being refunded</b> to the account you paid from. It usually reaches you in 5–7 working days. Questions? Call <a href="tel:8006222000" style={{ color: P.amber }}>8006222000</a>.
       </div>
     );
     if (order.payMethod === "upi" && (st === "paid" || st === "to_check")) return (
@@ -341,7 +407,7 @@ export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi }) {
   }
   if (st === "paid") return (
     <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
-      <b>✓ Paid</b>{order.payMethod === "wallet" ? " from your Homely Wallet" : order.payMethod === "upi" ? " by UPI" : ""}. Thank you!
+      <b>✓ Paid</b>{order.payMethod === "wallet" ? " from your Homely Wallet" : order.payMethod === "upi" ? (paidOnline(order) ? " online" : " by UPI") : ""}. Thank you!
     </div>
   );
   if (st === "to_check") return (
@@ -394,6 +460,7 @@ export function WalletPanel({ supabase, wide = false }) {
   const [err, setErr] = useState("");
   const [amount, setAmount] = useState(2000);
   const [paying, setPaying] = useState(null); // { amount, ref }
+  const [payBusy, setPayBusy] = useState(false); // Razorpay open
   const [note, setNote] = useState("");
 
   const load = useCallback(async () => {
@@ -421,6 +488,22 @@ export function WalletPanel({ supabase, wide = false }) {
   const entries = w?.entries || [];
   const pending = entries.filter(e => e.status === "pending");
   const pl = w?.payLater;
+
+  const online = isOnlineGateway(info);
+  const topUpOnline = async (amt) => {
+    setErr(""); setNote(""); setPayBusy(true);
+    try {
+      const resp = await payOnline(supabase, { kind: "topup", amount: amt, description: "Homely Wallet top-up" });
+      const v = await verifyOnline(supabase, resp);
+      if (v.status === "paid") setNote(`${fmtRs(amt)} added to your Homely Wallet. Thank you!`);
+      else if (v.status === "refunded") setErr(`That top-up couldn't be added, so your ${fmtRs(amt)} has been refunded (5–7 working days).`);
+      else setNote(`Thanks! Your ${fmtRs(amt)} payment is being confirmed. It shows here in a few minutes.`);
+      await load();
+    } catch (e) {
+      if (e.code !== RZP_CANCELLED) setErr(errMsg(e));
+    }
+    setPayBusy(false);
+  };
 
   const onPaid = async () => {
     const { error } = await supabase.rpc("my_wallet_topup", { p_amount: paying.amount, p_ref: paying.ref });
@@ -463,12 +546,15 @@ export function WalletPanel({ supabase, wide = false }) {
         })}
       </div>
       {sel && (
-        <button type="button" onClick={() => { setNote(""); setPaying({ amount: sel.amount, ref: newTopupRef() }); }}
-          style={{ display: "block", width: "100%", border: "none", borderRadius: 12, padding: 14, background: P.orange, color: "#fff", fontFamily: "inherit", fontWeight: 800, fontSize: 15.5, cursor: "pointer", boxShadow: "0 4px 12px rgba(232,120,26,.3)" }}>
-          Add {fmtRs(sel.amount)} via UPI{sel.bonus > 0 ? ` · get ${fmtRs(sel.amount + sel.bonus)}` : ""}
+        <button type="button" disabled={payBusy}
+          onClick={() => { if (online) topUpOnline(sel.amount); else { setNote(""); setPaying({ amount: sel.amount, ref: newTopupRef() }); } }}
+          style={{ display: "block", width: "100%", border: "none", borderRadius: 12, padding: 14, background: P.orange, color: "#fff", fontFamily: "inherit", fontWeight: 800, fontSize: 15.5, cursor: payBusy ? "wait" : "pointer", opacity: payBusy ? 0.7 : 1, boxShadow: "0 4px 12px rgba(232,120,26,.3)" }}>
+          {payBusy ? "Opening payment…" : `Add ${fmtRs(sel.amount)} ${online ? "online" : "via UPI"}${sel.bonus > 0 ? ` · get ${fmtRs(sel.amount + sel.bonus)}` : ""}`}
         </button>
       )}
-      <div style={{ fontSize: 12, color: P.inkLight, marginTop: 8, lineHeight: 1.45 }}>Your balance goes up once we've checked the payment. Wallet money is used only for Homely orders.</div>
+      <div style={{ fontSize: 12, color: P.inkLight, marginTop: 8, lineHeight: 1.45 }}>
+        {online ? "Pay by UPI, card or net banking (secure payment by Razorpay). The money shows in your balance straight away." : "Your balance goes up once we've checked the payment."} Wallet money is used only for Homely orders.
+      </div>
 
       {pl && pl.reason === "ok" && (
         <div style={{ marginTop: 16, background: P.blueBg, border: "1px solid #B6D2F2", color: P.blue, borderRadius: 12, padding: "10px 12px", fontSize: 13.5, lineHeight: 1.45 }}>
@@ -524,6 +610,24 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
     document.addEventListener("visibilitychange", onVis);
     return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
   }, [load]);
+  // Razorpay: every 3 min, mark paid the online payments whose customer closed the
+  // app before we heard back, and refund paid orders that were rejected / never placed.
+  const payInfo = usePaymentsInfo(supabase);
+  const online = isOnlineGateway(payInfo);
+  useEffect(() => {
+    if (!online) return;
+    let alive = true;
+    const run = async () => {
+      if (document.hidden) return;
+      try {
+        const r = await reconcileOnline(supabase);
+        if (alive && r.changed > 0) { load(); if (onChanged) onChanged(); }
+      } catch (e) { console.warn("[razorpay reconcile]", e.message); }
+    };
+    run();
+    const t = setInterval(run, 3 * 60 * 1000);
+    return () => { alive = false; clearInterval(t); };
+  }, [online, supabase]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const live = (orders || []).filter(o => o.status !== "rejected");
   const sum = (f) => live.filter(f).reduce((s, o) => s + (Number(o.total) || 0), 0);
