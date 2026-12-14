@@ -19,9 +19,9 @@ const HC = {
   dash: "#E6C7A2", green: "#2E7D32", greenBg: "#E8F5E9", red: "#C0392B", redBg: "#FDEAEA",
 };
 const SERIF = "'Playfair Display', Georgia, serif";
-// TEMP (29 Nov 2026): customer-facing credit ledger / "Amount due" hidden while the owner
-// brings every ledger up to date. Set back to true to show it again.
-const SHOW_CREDIT_LEDGER = false;
+// Customer-facing credit ledger / "Amount due". Was hidden 29 Nov – 15 Dec 2026 while the
+// owner brought every ledger up to date (all closed to ₹0 on 14 Dec). Set to false to hide it.
+const SHOW_CREDIT_LEDGER = true;
 
 const STATUS_LABEL = {
   pending: "Placed", preparing: "Preparing", ready: "Ready", dispatched: "On the way",
