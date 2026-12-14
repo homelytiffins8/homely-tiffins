@@ -3178,7 +3178,7 @@ function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
 // Art source: homely web app data\payment-poster-mockup\poster2.html (old art: poster.html, pay-popup.jpg / pay-banner.jpg).
 // Doesn't need the payments backend, so it can run on production before it.
 // ─────────────────────────────────────────────
-const PAY_POSTER_UNTIL = "2026-12-14"; // ended 14 Dec night: online payment (Razorpay) live from 15 Dec
+const PAY_POSTER_UNTIL = "2026-12-13"; // ended 14 Dec night: online payment (Razorpay) live from 15 Dec
 const PAY_POSTER_ALT = "A small update: online payment in a few more days. Payment gateway verification is delayed. Till then, order as usual. Pay later (credit) continues for a few more days. Coming soon, 3 easy ways to pay: UPI (pay with any UPI app right at checkout), Homely Wallet (add ₹1,000 get ₹20 extra, add ₹2,000 get ₹50 extra), or cash on delivery. Thank you for your patience.";
 const PAY_POSTER_SEEN_KEY = "htPayPosterSeen"; // IST date the pop-up was last shown on this device
 const payPosterOn = () => todayStr() <= PAY_POSTER_UNTIL;
