@@ -3,6 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
 import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
 import { LoyaltyCenter } from "./LoyaltyCenter";
+import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED, payOnline, verifyOnline, RZP_CANCELLED, useRazorpayReconcile, onlineLate } from "./Payments";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -430,6 +431,9 @@ const ORDER_KNOWN_FIELDS = new Set([
   "id", "phone", "customerName", "tower", "flat", "address", "items", "total",
   "status", "paymentMode", "promoCode", "referralCode", "notes", "date",
   "createdAt", "preparingAt", "readyAt", "dispatchedAt", "deliveredAt",
+  // Same-day payments: own columns, set only by place_order / staff_set_order_payment.
+  // Never written by the dashboard's full-row upserts (orderToRow skips them).
+  "payMethod", "payStatus", "payRef",
 ]);
 function orderToRow(o) {
   // Anything not mapped to a real column (rating object, promoLabel,
@@ -486,6 +490,9 @@ function rowToOrder(row) {
     readyAt: row.ready_at,
     dispatchedAt: row.dispatched_at,
     deliveredAt: row.delivered_at,
+    payMethod: row.pay_method || null,
+    payStatus: row.pay_status || null,
+    payRef: row.pay_ref || null,
   };
 }
 // Writes orders to the `orders` table — the single source of truth.
@@ -1100,6 +1107,11 @@ function mergeOrders(base, incoming) {
       } else if (incomingRating && !winner.rating) {
         winner = { ...winner, rating: incomingRating };
       }
+      // Payment fields: the incoming (server) copy is the truth — only the
+      // server changes them (place_order / staff_set_order_payment).
+      if (winner !== o && "payStatus" in o) {
+        winner = { ...winner, payMethod: o.payMethod, payStatus: o.payStatus, payRef: o.payRef };
+      }
       map.set(o.id, winner);
     }
   }
@@ -1336,7 +1348,13 @@ function PointsNudge({ info, cartTotal, signedIn, variant = "panel" }) {
 // verified phone, and offers their Homely Points / free-meal vouchers.
 // The server (place_order) re-checks every reward; amounts shown here are
 // the same calculation, for display.
-function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialInstructions, promoCodes = [], referralConfig, customers = [], account = null, onSignIn, onConfirm, onClose, wide = false }) {
+function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialInstructions, promoCodes = [], referralConfig, customers = [], account = null, onSignIn, onTopUp, onConfirm, onClose, wide = false }) {
+  // Same-day payments: how this order is paid (online / Homely Wallet / cash / Pay later)
+  const payInfo = usePaymentsInfo(supabase);
+  const [payOpts] = usePaymentOptions(supabase, account?.phone || "guest");
+  const [payMethod, setPayMethod] = useState(null);
+  const [rzpBusy, setRzpBusy] = useState(false); // Razorpay payment screen open
+  const [rzpErr, setRzpErr] = useState("");
   const prof = account?.profile || null;
   const [form, setForm] = useState({
     name: prof?.name || "", phone: account?.phone || "", tower: prof?.tower || "", flat: prof?.flat || "",
@@ -1432,6 +1450,20 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const belowMinRedeem = !!(loyalty?.enabled && pointValue > 0 && minRedeem > 0 && pointsBalance < minRedeem);
   const discount = codeDiscount + voucherDiscount + pointsDiscount;
   const finalTotal = Math.max(0, cartTotal - discount);
+  const signedInHere = !!(account?.signedIn && account?.phone && account.phone === form.phone.trim());
+  const payOn = !!(payInfo && payInfo.enabled);
+  const choices = payOn ? payChoices(payInfo, payOpts, finalTotal, signedInHere) : null;
+  // Keep a valid choice: default to Wallet when it covers the order, else pay online.
+  // Until the customer taps a choice, follow the default as the balance loads.
+  const payPicked = useRef(false);
+  const pickPayMethod = (m) => { payPicked.current = true; setPayMethod(m); };
+  useEffect(() => {
+    if (!payOn) return;
+    const ok = payMethod === "upi" || (payMethod === "wallet" && choices?.walletOk) || (payMethod === "later" && choices?.laterOk) || (payMethod === "cash" && choices?.cashOk);
+    const def = defaultPayMethod(payInfo, payOpts, finalTotal, signedInHere);
+    if (!ok || (!payPicked.current && def && def !== payMethod)) setPayMethod(def);
+  }, [payOn, payOpts, finalTotal, signedInHere, choices?.walletOk, choices?.laterOk, choices?.cashOk]); // eslint-disable-line react-hooks/exhaustive-deps
+  const payLoading = !payInfo; // settings not loaded yet (a moment after opening)
   // Under the minimum that earns points: how far off, and a way back to the menu.
   const earnLine = earnShort > 0 && (
     <div data-testid="earn-short" style={{ padding: "6px 0 2px" }}>
@@ -1499,6 +1531,20 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         order.referrerPhone = promoResult.referrerPhone;
         order.referrerName = promoResult.referrerName;
         order.referrerRewardPending = true; // paid out on delivery in handleAdvanceOrder
+      }
+    }
+    if (payOn) {
+      if (finalTotal <= 0) order.payMethod = "free";
+      else {
+        order.payMethod = payMethod || "upi";
+        if (order.payMethod === "upi") {
+          // Pay online (Razorpay) first; once paid, place the order and the server marks it paid.
+          setRzpErr(""); setRzpBusy(true);
+          payOnline(supabase, { kind: "order", htId: order.id, amount: order.total, name: order.customerName, phone: order.phone, description: "Homely Tiffins order" })
+            .then(resp => { setRzpBusy(false); order.payRef = resp.razorpay_payment_id; onConfirm(order, resp); })
+            .catch(e => { setRzpBusy(false); if (e.code !== RZP_CANCELLED) setRzpErr(e.message || "Payment didn't go through. Please try again."); });
+          return;
+        }
       }
     }
     onConfirm(order);
@@ -1750,8 +1796,13 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
           </div>
         )}
 
-        <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: wide ? 18 : 24 }} onClick={handleConfirm}>
-          ✓ Confirm Order · ₹{finalTotal}
+        {payOn && finalTotal > 0 && (
+          <PaymentChoice info={payInfo} opts={payOpts} total={finalTotal} value={payMethod} onChange={pickPayMethod}
+            signedIn={signedInHere} onSignIn={account?.signedIn ? null : onSignIn} onTopUp={account?.signedIn ? onTopUp : null} />
+        )}
+        {rzpErr && <div role="alert" style={{ marginTop: 14, background: "#FDEAEA", color: "#C0392B", borderRadius: 10, padding: "9px 11px", fontSize: 13, fontWeight: 600, lineHeight: 1.4 }}>{rzpErr}</div>}
+        <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: rzpErr ? 10 : wide ? 18 : 24, opacity: payLoading || rzpBusy ? 0.6 : 1 }} disabled={payLoading || rzpBusy} onClick={handleConfirm}>
+          {payLoading ? "Loading…" : rzpBusy ? "Opening payment…" : payOn && finalTotal > 0 ? confirmLabel(payMethod || "upi", finalTotal) : `✓ Confirm Order · ₹${finalTotal}`}
         </button>
         <button className="ht-btn btn-ghost btn-full btn-sm" style={{ marginTop: 8 }} onClick={onClose}>
           Cancel
@@ -3127,7 +3178,7 @@ function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
 // Art source: homely web app data\payment-poster-mockup\poster2.html (old art: poster.html, pay-popup.jpg / pay-banner.jpg).
 // Doesn't need the payments backend, so it can run on production before it.
 // ─────────────────────────────────────────────
-const PAY_POSTER_UNTIL = "2026-12-20"; // 14 Dec: art changed to "online payment in a few more days" (gateway verification delayed)
+const PAY_POSTER_UNTIL = "2026-12-14"; // ended 14 Dec night: online payment (Razorpay) live from 15 Dec
 const PAY_POSTER_ALT = "A small update: online payment in a few more days. Payment gateway verification is delayed. Till then, order as usual. Pay later (credit) continues for a few more days. Coming soon, 3 easy ways to pay: UPI (pay with any UPI app right at checkout), Homely Wallet (add ₹1,000 get ₹20 extra, add ₹2,000 get ₹50 extra), or cash on delivery. Thank you for your patience.";
 const PAY_POSTER_SEEN_KEY = "htPayPosterSeen"; // IST date the pop-up was last shown on this device
 const payPosterOn = () => todayStr() <= PAY_POSTER_UNTIL;
@@ -3331,6 +3382,11 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   // My Homely customer account (phone login). Guests never need it — the
   // menu and checkout work exactly as before without signing in.
   const account = useCustomerAccount(supabase);
+  // Same-day payments: settings (start date, top-ups) + which My Homely page to open
+  const payInfo = usePaymentsInfo(supabase);
+  const [homelyView, setHomelyView] = useState(null);
+  const [homelyBackToMenu, setHomelyBackToMenu] = useState(false); // opened from checkout: back keeps the cart on the menu
+  const openWallet = (fromCheckout = false) => { setShowModal(false); setHomelyView("wallet"); setHomelyBackToMenu(fromCheckout === true); setStep("homely"); };
   // Keeps the login screen up after the OTP signs the customer in, so they can set a password.
   const [homelyLoginHold, setHomelyLoginHold] = useState(false);
   const [showContact, setShowContact] = useState(false);
@@ -3740,17 +3796,30 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const reorderMeal = reorder && reorder.meals.length ? reorder.meals[0] : null;
   const finishReorderMeal = () => setReorder(r => r ? { ...r, meals: r.meals.slice(1) } : r);
 
-  const handleConfirmOrder = async (order) => {
+  // rzp: Razorpay's { razorpay_payment_id, razorpay_order_id, razorpay_signature } when paid online.
+  const handleConfirmOrder = async (order, rzp) => {
     setShowModal(false);
     const res = await onPlaceOrder(order);
     if (res && res.ok === false) {
+      // Paid online but the order wasn't saved: the server refunds the payment.
+      let refundNote = "";
+      if (rzp) {
+        try {
+          const v = await verifyOnline(supabase, rzp, true);
+          refundNote = v.status === "refunded"
+            ? `\n\nYour payment of ₹${order.total} has been refunded. It reaches your account in 5–7 working days.`
+            : "\n\nYour online payment will be refunded automatically. Questions? Call 8006222000.";
+        } catch {
+          refundNote = "\n\nYour online payment will be refunded automatically within 15 minutes. Questions? Call 8006222000.";
+        }
+      }
       // Order was not saved — keep the cart so nothing is lost.
-      window.alert(
+      window.alert((
         res.reason === "kitchen_closed" ? "Sorry, the kitchen is closed right now and is not accepting orders. Your order was NOT placed."
         : res.reason === "kitchen_paused" ? "Sorry, orders are paused for a few minutes because of many orders. Your order was NOT placed, but your cart is saved — please try again when the timer ends."
         : res.reason === "unavailable" ? `Sorry, something in your cart is no longer available${res.detail && !/PLANS_NOT_AVAILABLE/.test(res.detail) ? ` (${res.detail})` : ""}. The menu has been refreshed — please review your cart. Your order was NOT placed.`
         : res.reason === "invalid" ? `Your order could not be placed: ${res.detail || "please check your details"}.`
-        : "Sorry, your order could not be placed. Please check your connection and try again.");
+        : "Sorry, your order could not be placed. Please check your connection and try again.") + refundNote);
       if (res.reason === "kitchen_closed" || res.reason === "kitchen_paused") setStep("home");
       return;
     }
@@ -3759,7 +3828,16 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     // Which meals were ordered is read from the saved order on the server.
     trackEvent("order_placed", { orderId: order.id, props: { order_id: order.id, total: order.total } }, `order:${order.id}`);
     if (account.signedIn) setTimeout(() => account.refresh(), 1500); // points / vouchers used
-    setActiveOrder((res && res.order) || order);
+    let placed = (res && res.order) || order;
+    if (rzp) {
+      // The server checks the payment with Razorpay and marks the order paid.
+      // If this call is lost, the staff dashboard's 3-minute check does it instead.
+      try {
+        const v = await verifyOnline(supabase, rzp);
+        if (v.status === "paid") placed = { ...placed, payMethod: "upi", payStatus: "paid", payRef: rzp.razorpay_payment_id };
+      } catch (e) { console.warn("[razorpay verify]", e.message); }
+    }
+    setActiveOrder(placed);
     setStep("track");
     setCart({});
     setPlanCartMeta({});
@@ -3886,7 +3964,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         towers={TOWERS}
         canOrder={!!(kitchenOpen && menuAvailable)}
         kitchenState={kitchenPause ? "paused" : !kitchenSwitchOn ? "closed" : !menuAvailable ? "nomenu" : "open"}
-        onClose={() => setStep("home")}
+        initialView={homelyView}
+        onClose={() => { setHomelyView(null); setHomelyBackToMenu(false); setStep(homelyBackToMenu && kitchenOpen ? "order" : "home"); }}
         wide={isDesktop}
         onOrderAgain={startReorder}
         onOpenPrefs={async () => {
@@ -3941,6 +4020,24 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             </div>
             <OrderTracker status={live.status} horizontal={isDesktop} />
           </div>
+
+          {<OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null}
+            onPayOnline={payInfo?.enabled ? async () => {
+              // Pay this cash order online (Razorpay); the server marks it paid.
+              try {
+                const resp = await payOnline(supabase, { kind: "order", htId: live.id, amount: live.total, name: live.customerName, phone: live.phone, description: "Homely Tiffins order" });
+                const v = await verifyOnline(supabase, resp);
+                if (v.status === "paid") {
+                  const patch = o => o.id === live.id ? { ...o, payMethod: "upi", payStatus: "paid", payRef: resp.razorpay_payment_id } : o;
+                  setMyOrders(prev => prev.map(patch));
+                  setActiveOrder(prev => prev ? patch(prev) : prev);
+                } else if (v.status === "refunded") {
+                  window.alert(`This order didn't need the payment, so your ₹${v.amount || live.total} has been refunded (5–7 working days).`);
+                }
+              } catch (e) {
+                if (e.code !== RZP_CANCELLED) window.alert(e.message || "Payment didn't go through. Please try again.");
+              }
+            } : null} />}
 
           {stuckPending && (
             <div className="ht-card slide-in" style={{
@@ -4478,6 +4575,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
             customers={customers}
             account={account.signedIn ? account : null}
             onSignIn={() => setCheckoutLogin(true)}
+            onTopUp={() => openWallet(true)}
             wide={isDesktop}
             onConfirm={handleConfirmOrder}
             onClose={() => setShowModal(false)}
@@ -4972,6 +5070,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         <div style={isDesktop ? { maxWidth: 480, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
           <img src="/pay-banner-2.jpg" alt={PAY_POSTER_ALT} width={720} height={932} loading="lazy"
             style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.6%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }} />
+        </div>
+      )}
+
+      {/* Same-day payments announcement (until start date + 2 weeks; the poster above replaces it while it shows) */}
+      {!payPosterOn() && payInfo && payInfo.enabled && todayStr() <= (payInfo.bannerUntil || "") && (
+        <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+          <PaymentsBanner info={payInfo} todayYmd={todayStr()} onWallet={() => openWallet(false)} wide={isDesktop} />
         </div>
       )}
 
@@ -6271,7 +6376,8 @@ function printKOT(order) {
   w.document.close();
 }
 
-function OrderCard({ order, onAdvance, onReject, now }) {
+function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, onMarkOldPaid }) {
+  const payFlag = payFlagFor(payFlags, order);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const next = STATUS_FLOW[order.status];
   const canReject = order.status === "pending" || order.status === "preparing" || order.status === "ready" || order.status === "dispatched";
@@ -6300,7 +6406,10 @@ function OrderCard({ order, onAdvance, onReject, now }) {
       marginBottom: 12,
       borderColor: cardBorder,
       background: cardBg,
+      // Last payment pending (earlier online/cash order unpaid, ordered again): dark-red border + band
+      ...(payFlag ? { border: `2.5px solid ${PAY_FLAG_RED}`, background: "#FBEDED", overflow: "hidden" } : null),
     }}>
+      {payFlag && <PayPendingBand flag={payFlag} onMarkPaid={onMarkOldPaid} style={{ margin: "-18px -18px 14px" }} />}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 10 }}>
         <div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 2, flexWrap: "wrap" }}>
@@ -6347,6 +6456,8 @@ function OrderCard({ order, onAdvance, onReject, now }) {
           )}
         </div>
       </div>
+
+      {onSetPayment && <OrderCardPayment order={order} onSetPayment={onSetPayment} />}
 
       <div style={{ background: C.cream, borderRadius: 8, padding: "8px 12px", marginBottom: hasInstructions ? 8 : 12 }}>
         <ul style={{ margin: 0, paddingLeft: 18, listStyleType: "disc" }}>
@@ -6445,7 +6556,7 @@ function OrderCard({ order, onAdvance, onReject, now }) {
 // ─────────────────────────────────────────────
 // ORDER DASHBOARD (backend)
 // ─────────────────────────────────────────────
-function OrderDashboard({ todayOrders, onAdvance, onReject }) {
+function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment, payFlags, onMarkOldPaid }) {
   const [selectedStatus, setSelectedStatus] = useState(null);
 
   // ── Shared 30-second ticker for live order timers ──
@@ -6542,7 +6653,7 @@ function OrderDashboard({ todayOrders, onAdvance, onReject }) {
               <p style={{ fontSize: 13 }}>No {selectedConfig.label.toLowerCase()} orders</p>
             </div>
           ) : (
-            filteredOrders.map(o => <OrderCard key={o.id} order={o} onAdvance={onAdvance} onReject={onReject} now={now} />)
+            filteredOrders.map(o => <OrderCard key={o.id} order={o} onAdvance={onAdvance} onReject={onReject} onSetPayment={onSetPayment} now={now} payFlags={payFlags} onMarkOldPaid={onMarkOldPaid} />)
           )}
         </div>
       )}
@@ -9034,13 +9145,13 @@ function PinGate({ label, onUnlock }) {
   );
 }
 
-function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrders, ordersHistory, customers, credit, kitchenOpen, kitchenPause = null, poll, pollResponses, promoCodes, referralConfig, onSaveMenu, onSavePlanConfig, onSaveContactInfo, onMarkContactRead, onDeleteContactMessage, onAdvanceOrder, onAdvanceOrders /* TEMP-BATCH-BOARD */, onRejectOrder, onLogout, onAddCredit, onDeleteCreditEntry, onResetCreditCustomer, onDeleteCreditCustomer, onReconcileCredit, onPreviewReconcile, onToggleKitchen, onPauseKitchen, onExtendPause, onResumeKitchen, onResetAllData, onSavePoll, onTogglePoll, onClearPollResponses, onSavePromoCodes, onSaveReferralConfig }) {
+function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrders, ordersHistory, customers, credit, kitchenOpen, kitchenPause = null, poll, pollResponses, promoCodes, referralConfig, onSaveMenu, onSavePlanConfig, onSaveContactInfo, onMarkContactRead, onDeleteContactMessage, onAdvanceOrder, onAdvanceOrders /* TEMP-BATCH-BOARD */, onRejectOrder, onSetPayment, onLogout, onAddCredit, onDeleteCreditEntry, onResetCreditCustomer, onDeleteCreditCustomer, onReconcileCredit, onPreviewReconcile, onToggleKitchen, onPauseKitchen, onExtendPause, onResumeKitchen, onResetAllData, onSavePoll, onTogglePoll, onClearPollResponses, onSavePromoCodes, onSaveReferralConfig }) {
   const [tab, setTabRaw] = useState("orders");
   const [openCustomerId, setOpenCustomerId] = useState(null); // lets reports deep-link into a customer profile
   // PIN gate for credit / analytics / customers: the unlock applies to ONE tab
   // and is dropped the moment the owner switches to any other tab.
   const [unlockedTab, setUnlockedTab] = useState(null);
-  const PROTECTED_TABS = ["credit", "analytics", "customers", "loyalty"];
+  const PROTECTED_TABS = ["credit", "payments", "analytics", "customers", "loyalty"];
   const setTab = (id) => {
     if (id !== tab) { setUnlockedTab(null); setTabRaw(id); }
   };
@@ -9064,6 +9175,48 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
     return Array.from(map.values());
   }, [todayOrders, ordersHistory]);
 
+  // Same-day payments: orders still waiting (any day): cash not marked collected,
+  // and online orders Razorpay never confirmed. They stay on the Payments tab,
+  // with a red count on the tab, until someone taps a button.
+  // Also brings "flags": customers with an earlier online/cash order not paid (moved to
+  // Credit) and money still due — their new orders get the dark-red band.
+  const [payCheck, setPayCheck] = useState({ orders: [], flags: [] });
+  const loadPayCheck = useCallback(async () => {
+    const { data, error } = await supabase.rpc("staff_payments_to_check");
+    if (!error && data) setPayCheck({ orders: (data.orders || []).map(rowToOrder), flags: data.flags || [] });
+  }, []);
+  // Razorpay check every 3 min while the dashboard is open, on any tab (refunds
+  // for rejected paid orders, payments whose customer closed the app).
+  const staffPayInfo = usePaymentsInfo(supabase);
+  useRazorpayReconcile(supabase, !!staffPayInfo?.enabled, loadPayCheck);
+  const payFlags = useMemo(() => {
+    const m = {};
+    (payCheck.flags || []).forEach(f => { if (f && f.phone) m[f.phone] = f; });
+    return m;
+  }, [payCheck.flags]);
+  useEffect(() => {
+    loadPayCheck();
+    const t = setInterval(() => { if (!document.hidden) loadPayCheck(); }, 60000);
+    const onVis = () => { if (!document.hidden) loadPayCheck(); };
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
+  }, [loadPayCheck]);
+  const unchecked = useMemo(() => {
+    const map = new Map();
+    payCheck.orders.forEach(o => map.set(o.id, o));
+    // The live copies (realtime) are fresher than the last server check.
+    [...(ordersHistory || []), ...dashboardOrders].forEach(o => { if (o && (map.has(o.id) || payStatusOf(o) === "to_check")) map.set(o.id, o); });
+    return Array.from(map.values()).filter(o => o.status !== "rejected" && payStatusOf(o) === "to_check");
+  }, [payCheck.orders, dashboardOrders, ordersHistory]);
+  // Online orders are normally confirmed within seconds: count them only once late.
+  const paymentsAlert = unchecked.filter(o => o.payMethod !== "upi" || onlineLate(o)).length;
+  const setPayment = useCallback(async (orderId, status) => {
+    await onSetPayment(orderId, status);
+    setPayCheck(prev => ({ ...prev, orders: prev.orders.map(o => o.id === orderId ? { ...o, payStatus: status } : o) }));
+    loadPayCheck(); // flags change when an order becomes (un)paid
+  }, [onSetPayment, loadPayCheck]);
+  const markOldPaid = useCallback((orderId) => setPayment(orderId, "paid"), [setPayment]);
+
   const pendingCount = dashboardOrders.filter(o => o.status === "pending").length;
   const creditAlert = credit.filter(c => c.balance > 0).length;
   const unreadContactCount = (contactMessages || []).filter(m => !m.read).length;
@@ -9073,6 +9226,7 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
     { id: "menu",     label: "🍽️ Menu" },
     { id: "plans",    label: "📋 Plans" },
     { id: "credit",   label: "📒 Credit" },
+    { id: "payments", label: "💳 Payments" },
     { id: "analytics",label: "📊 Analytics" },
     { id: "customers",label: "👥 Customers" },
     { id: "feedback", label: "🗳️ Feedback" },
@@ -9178,11 +9332,16 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
                 {creditAlert}
               </span>
             )}
+            {t.id === "payments" && paymentsAlert > 0 && (
+              <span title={`${paymentsAlert} payment${paymentsAlert > 1 ? "s" : ""} to check`} style={{ position: "absolute", top: 8, right: 4, background: C.red, color: C.white, borderRadius: "50%", width: 16, height: 16, fontSize: 9, fontWeight: 800, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                {paymentsAlert}
+              </span>
+            )}
           </button>
         ))}
       </div>
       <div style={{ maxWidth: 680, margin: "0 auto", padding: "0 16px 40px" }}>
-        {tab === "orders"    && <OrderDashboard todayOrders={dashboardOrders} onAdvance={onAdvanceOrder} onReject={onRejectOrder} />}
+        {tab === "orders"    && <OrderDashboard todayOrders={dashboardOrders} onAdvance={onAdvanceOrder} onReject={onRejectOrder} onSetPayment={setPayment} payFlags={payFlags} onMarkOldPaid={markOldPaid} />}
         {tab === "batches"   && <BatchBoard orders={dashboardOrders} onAdvanceMany={onAdvanceOrders} />}{/* TEMP-BATCH-BOARD */}
         {tab === "menu"      && <MenuEditor menu={menu} onSave={onSaveMenu} />}
         {tab === "plans"     && <PlanMenuEditor planConfig={planConfig} onSave={onSavePlanConfig} />}
@@ -9191,6 +9350,13 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
           <PinGate label={tabs.find(t => t.id === tab)?.label.replace(/^\S+\s/, "")} onUnlock={() => setUnlockedTab(tab)} />
         )}
         {tab === "credit"    && sensitiveUnlocked && <CreditLedger credit={credit} todayOrders={todayOrders} ordersHistory={ordersHistory} onAddCredit={onAddCredit} onDeleteEntry={onDeleteCreditEntry} onResetCustomer={onResetCreditCustomer} onDeleteCustomer={onDeleteCreditCustomer} onReconcile={onReconcileCredit} onPreviewReconcile={onPreviewReconcile} />}
+        {tab === "payments"  && sensitiveUnlocked && (
+          <div style={{ paddingTop: 20 }}>
+            {/* Same-day payments: today's totals + cash to collect / online not confirmed */}
+            <OwnerPaymentsStrip orders={dashboardOrders} toCheckOrders={unchecked} onSetPayment={setPayment} C={C} />
+            <OwnerPaymentsCenter supabase={supabase} C={C} />
+          </div>
+        )}
         {tab === "analytics" && sensitiveUnlocked && <AnalyticsPanel todayOrders={todayOrders} ordersHistory={ordersHistory} customers={customers} onResetAllData={onResetAllData} onOpenCustomer={(id) => { setOpenCustomerId(id); setTab("customers"); }} />}
         {tab === "customers" && sensitiveUnlocked && <CustomersSection supabase={supabase} C={C} openCustomerId={openCustomerId} onOpened={() => setOpenCustomerId(null)} />}
         {tab === "loyalty"   && sensitiveUnlocked && <LoyaltyCenter supabase={supabase} C={C} />}
@@ -10167,6 +10333,20 @@ export default function App() {
     sendOrderStatusPush(order.phone, "Homely Tiffins", "Sorry — your order couldn't be accepted today. Please call us for details.");
   }, [todayOrders]);
 
+  // ── Same-day payments: staff mark cash collected / an online payment sorted out / not received ──
+  // Server RPC (also writes the credit ledger when needed); throws on error so
+  // the button can show it.
+  const handleSetPayment = useCallback(async (orderId, status) => {
+    const { data, error } = await supabase.rpc("staff_set_order_payment", { p_order_id: orderId, p_status: status });
+    if (error) throw error;
+    if (data) {
+      const fresh = rowToOrder(data);
+      const patch = o => o.id === orderId ? { ...o, payMethod: fresh.payMethod, payStatus: fresh.payStatus, payRef: fresh.payRef } : o;
+      setTodayOrders(prev => prev.map(patch));
+      setOrdersHistory(prev => prev.map(patch));
+    }
+  }, []);
+
   // ── Submit customer rating ──
   // Order might live in todayOrders (rated same day) OR ordersHistory (rated
   // on a later visit). Locate it, attach the rating, and write back using the
@@ -10362,6 +10542,7 @@ export default function App() {
           onAdvanceOrder={handleAdvanceOrder}
           /* TEMP-BATCH-BOARD */ onAdvanceOrders={handleAdvanceOrders}
           onRejectOrder={handleRejectOrder}
+          onSetPayment={handleSetPayment}
           onLogout={handleOwnerLogout}
           onAddCredit={handleAddCredit}
           onDeleteCreditEntry={handleDeleteCreditEntry}
