@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
 import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
 import { LoyaltyCenter } from "./LoyaltyCenter";
-import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, UpiPayScreen, orderPayRef, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED, isOnlineGateway, payOnline, verifyOnline, RZP_CANCELLED } from "./Payments";
+import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED, payOnline, verifyOnline, RZP_CANCELLED, useRazorpayReconcile, onlineLate } from "./Payments";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -1349,11 +1349,10 @@ function PointsNudge({ info, cartTotal, signedIn, variant = "panel" }) {
 // The server (place_order) re-checks every reward; amounts shown here are
 // the same calculation, for display.
 function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialInstructions, promoCodes = [], referralConfig, customers = [], account = null, onSignIn, onTopUp, onConfirm, onClose, wide = false }) {
-  // Same-day payments: how this order is paid (UPI / Homely Wallet / Pay later)
+  // Same-day payments: how this order is paid (online / Homely Wallet / cash / Pay later)
   const payInfo = usePaymentsInfo(supabase);
   const [payOpts] = usePaymentOptions(supabase, account?.phone || "guest");
   const [payMethod, setPayMethod] = useState(null);
-  const [upiOrder, setUpiOrder] = useState(null); // order waiting on the UPI screen
   const [rzpBusy, setRzpBusy] = useState(false); // Razorpay payment screen open
   const [rzpErr, setRzpErr] = useState("");
   const prof = account?.profile || null;
@@ -1454,7 +1453,7 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const signedInHere = !!(account?.signedIn && account?.phone && account.phone === form.phone.trim());
   const payOn = !!(payInfo && payInfo.enabled);
   const choices = payOn ? payChoices(payInfo, payOpts, finalTotal, signedInHere) : null;
-  // Keep a valid choice: default to Wallet when it covers the order, else UPI.
+  // Keep a valid choice: default to Wallet when it covers the order, else pay online.
   // Until the customer taps a choice, follow the default as the balance loads.
   const payPicked = useRef(false);
   const pickPayMethod = (m) => { payPicked.current = true; setPayMethod(m); };
@@ -1538,18 +1537,12 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
       if (finalTotal <= 0) order.payMethod = "free";
       else {
         order.payMethod = payMethod || "upi";
-        if (order.payMethod === "upi" && isOnlineGateway(payInfo)) {
-          // Razorpay: pay first; once paid, place the order and the server marks it paid.
+        if (order.payMethod === "upi") {
+          // Pay online (Razorpay) first; once paid, place the order and the server marks it paid.
           setRzpErr(""); setRzpBusy(true);
           payOnline(supabase, { kind: "order", htId: order.id, amount: order.total, name: order.customerName, phone: order.phone, description: "Homely Tiffins order" })
             .then(resp => { setRzpBusy(false); order.payRef = resp.razorpay_payment_id; onConfirm(order, resp); })
             .catch(e => { setRzpBusy(false); if (e.code !== RZP_CANCELLED) setRzpErr(e.message || "Payment didn't go through. Please try again."); });
-          return;
-        }
-        if (order.payMethod === "upi") {
-          // Pay first, then "I've paid" places the order (status: payment to check).
-          order.payRef = orderPayRef(order.id);
-          setUpiOrder(order);
           return;
         }
       }
@@ -1811,12 +1804,6 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: rzpErr ? 10 : wide ? 18 : 24, opacity: payLoading || rzpBusy ? 0.6 : 1 }} disabled={payLoading || rzpBusy} onClick={handleConfirm}>
           {payLoading ? "Loading…" : rzpBusy ? "Opening payment…" : payOn && finalTotal > 0 ? confirmLabel(payMethod || "upi", finalTotal) : `✓ Confirm Order · ₹${finalTotal}`}
         </button>
-        {upiOrder && (
-          <UpiPayScreen info={payInfo} amount={upiOrder.total} refCode={upiOrder.payRef} title="Homely Tiffins order" wide={wide}
-            cancelLabel="← Back to checkout"
-            onPaid={async () => { onConfirm(upiOrder); }}
-            onCancel={() => setUpiOrder(null)} />
-        )}
         <button className="ht-btn btn-ghost btn-full btn-sm" style={{ marginTop: 8 }} onClick={onClose}>
           Cancel
         </button>
@@ -3395,9 +3382,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   // My Homely customer account (phone login). Guests never need it — the
   // menu and checkout work exactly as before without signing in.
   const account = useCustomerAccount(supabase);
-  // Same-day payments: settings (UPI ID, start date, top-ups) + which My Homely page to open
+  // Same-day payments: settings (start date, top-ups) + which My Homely page to open
   const payInfo = usePaymentsInfo(supabase);
-  const [cashToUpi, setCashToUpi] = useState(null); // cash order the customer is paying by UPI instead
   const [homelyView, setHomelyView] = useState(null);
   const [homelyBackToMenu, setHomelyBackToMenu] = useState(false); // opened from checkout: back keeps the cart on the menu
   const openWallet = (fromCheckout = false) => { setShowModal(false); setHomelyView("wallet"); setHomelyBackToMenu(fromCheckout === true); setStep("homely"); };
@@ -4036,9 +4022,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           </div>
 
           {<OrderPaymentNote order={live} wide={isDesktop} onOpenWallet={live.payMethod === "upi" ? () => openWallet(false) : null}
-            online={isOnlineGateway(payInfo)}
-            onPayByUpi={isOnlineGateway(payInfo) ? async () => {
-              // Razorpay: pay this cash order online; the server marks it paid.
+            onPayOnline={payInfo?.enabled ? async () => {
+              // Pay this cash order online (Razorpay); the server marks it paid.
               try {
                 const resp = await payOnline(supabase, { kind: "order", htId: live.id, amount: live.total, name: live.customerName, phone: live.phone, description: "Homely Tiffins order" });
                 const v = await verifyOnline(supabase, resp);
@@ -4052,20 +4037,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
               } catch (e) {
                 if (e.code !== RZP_CANCELLED) window.alert(e.message || "Payment didn't go through. Please try again.");
               }
-            } : payInfo?.enabled && payInfo?.upiId ? () => setCashToUpi(live) : null} />}
-          {cashToUpi && cashToUpi.id === live.id && (
-            <UpiPayScreen info={payInfo} amount={cashToUpi.total} refCode={orderPayRef(cashToUpi.id)} title="Homely Tiffins order" wide={isDesktop}
-              cancelLabel="← Pay in cash instead"
-              onPaid={async () => {
-                const { data, error } = await supabase.rpc("order_pay_by_upi", { p_order_id: cashToUpi.id, p_phone: cashToUpi.phone });
-                if (error) throw error;
-                const patch = o => o.id === cashToUpi.id ? { ...o, ...(data || {}) } : o;
-                setMyOrders(prev => prev.map(patch));
-                setActiveOrder(prev => prev ? patch(prev) : prev);
-                setCashToUpi(null);
-              }}
-              onCancel={() => setCashToUpi(null)} />
-          )}
+            } : null} />}
 
           {stuckPending && (
             <div className="ht-card slide-in" style={{
@@ -6434,7 +6406,7 @@ function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, on
       marginBottom: 12,
       borderColor: cardBorder,
       background: cardBg,
-      // Last payment pending (earlier UPI/cash order unpaid, ordered again): dark-red border + band
+      // Last payment pending (earlier online/cash order unpaid, ordered again): dark-red border + band
       ...(payFlag ? { border: `2.5px solid ${PAY_FLAG_RED}`, background: "#FBEDED", overflow: "hidden" } : null),
     }}>
       {payFlag && <PayPendingBand flag={payFlag} onMarkPaid={onMarkOldPaid} style={{ margin: "-18px -18px 14px" }} />}
@@ -9203,16 +9175,20 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
     return Array.from(map.values());
   }, [todayOrders, ordersHistory]);
 
-  // Same-day payments: UPI orders still waiting for a check (any day) + Wallet
-  // top-ups waiting. An unchecked UPI order never becomes a due, so it stays on
-  // the Payments tab, with a red count on the tab, until someone taps a button.
-  // Also brings "flags": customers with an earlier UPI/cash order not paid (moved to
+  // Same-day payments: orders still waiting (any day): cash not marked collected,
+  // and online orders Razorpay never confirmed. They stay on the Payments tab,
+  // with a red count on the tab, until someone taps a button.
+  // Also brings "flags": customers with an earlier online/cash order not paid (moved to
   // Credit) and money still due — their new orders get the dark-red band.
-  const [payCheck, setPayCheck] = useState({ orders: [], topups: 0, flags: [] });
+  const [payCheck, setPayCheck] = useState({ orders: [], flags: [] });
   const loadPayCheck = useCallback(async () => {
     const { data, error } = await supabase.rpc("staff_payments_to_check");
-    if (!error && data) setPayCheck({ orders: (data.orders || []).map(rowToOrder), topups: Number(data.topups) || 0, flags: data.flags || [] });
+    if (!error && data) setPayCheck({ orders: (data.orders || []).map(rowToOrder), flags: data.flags || [] });
   }, []);
+  // Razorpay check every 3 min while the dashboard is open, on any tab (refunds
+  // for rejected paid orders, payments whose customer closed the app).
+  const staffPayInfo = usePaymentsInfo(supabase);
+  useRazorpayReconcile(supabase, !!staffPayInfo?.enabled, loadPayCheck);
   const payFlags = useMemo(() => {
     const m = {};
     (payCheck.flags || []).forEach(f => { if (f && f.phone) m[f.phone] = f; });
@@ -9232,7 +9208,8 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
     [...(ordersHistory || []), ...dashboardOrders].forEach(o => { if (o && (map.has(o.id) || payStatusOf(o) === "to_check")) map.set(o.id, o); });
     return Array.from(map.values()).filter(o => o.status !== "rejected" && payStatusOf(o) === "to_check");
   }, [payCheck.orders, dashboardOrders, ordersHistory]);
-  const paymentsAlert = unchecked.length + payCheck.topups;
+  // Online orders are normally confirmed within seconds: count them only once late.
+  const paymentsAlert = unchecked.filter(o => o.payMethod !== "upi" || onlineLate(o)).length;
   const setPayment = useCallback(async (orderId, status) => {
     await onSetPayment(orderId, status);
     setPayCheck(prev => ({ ...prev, orders: prev.orders.map(o => o.id === orderId ? { ...o, payStatus: status } : o) }));
@@ -9375,8 +9352,8 @@ function BackendApp({ menu, planConfig, contactInfo, contactMessages, todayOrder
         {tab === "credit"    && sensitiveUnlocked && <CreditLedger credit={credit} todayOrders={todayOrders} ordersHistory={ordersHistory} onAddCredit={onAddCredit} onDeleteEntry={onDeleteCreditEntry} onResetCustomer={onResetCreditCustomer} onDeleteCustomer={onDeleteCreditCustomer} onReconcile={onReconcileCredit} onPreviewReconcile={onPreviewReconcile} />}
         {tab === "payments"  && sensitiveUnlocked && (
           <div style={{ paddingTop: 20 }}>
-            {/* Same-day payments: today's totals + UPI orders / Wallet top-ups to check */}
-            <OwnerPaymentsStrip supabase={supabase} orders={dashboardOrders} toCheckOrders={unchecked} onSetPayment={setPayment} onChanged={loadPayCheck} C={C} />
+            {/* Same-day payments: today's totals + cash to collect / online not confirmed */}
+            <OwnerPaymentsStrip orders={dashboardOrders} toCheckOrders={unchecked} onSetPayment={setPayment} C={C} />
             <OwnerPaymentsCenter supabase={supabase} C={C} />
           </div>
         )}
@@ -10356,7 +10333,7 @@ export default function App() {
     sendOrderStatusPush(order.phone, "Homely Tiffins", "Sorry — your order couldn't be accepted today. Please call us for details.");
   }, [todayOrders]);
 
-  // ── Same-day payments: staff confirm a UPI payment / mark not received ──
+  // ── Same-day payments: staff mark cash collected / an online payment sorted out / not received ──
   // Server RPC (also writes the credit ledger when needed); throws on error so
   // the button can show it.
   const handleSetPayment = useCallback(async (orderId, status) => {

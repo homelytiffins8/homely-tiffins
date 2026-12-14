@@ -1,16 +1,17 @@
 import { useState, useEffect, useCallback, Fragment } from "react";
-import { createPortal } from "react-dom";
-import QRCode from "qrcode";
 
 // ─────────────────────────────────────────────────────────────
-// SAME-DAY PAYMENTS (owner, 6 Dec 2026)
-// Checkout pays by UPI (free UPI link + QR + "I've paid", staff confirm),
-// Homely Wallet (prepaid, staff confirm each top-up) or Pay later (only for
+// SAME-DAY PAYMENTS (owner, 6 Dec 2026; Razorpay since 14 Dec 2026)
+// Checkout: Pay online (Razorpay: UPI, cards, net banking), Homely Wallet
+// (prepaid, topped up online), Cash on delivery, or Pay later (only for
 // customers the owner allows; everyone until the start date).
-// Server side: supabase/migrations/20261206100000_same_day_payments.sql
-//   payments_public_info · my_payment_options · my_wallet · my_wallet_topup
-//   staff_set_order_payment · staff_wallet_overview · staff_wallet_check
-//   staff_wallet_adjust · staff_pay_later_list · staff_pay_later_set
+// pay_method 'upi' = paid online through Razorpay.
+// Server side: supabase/migrations/20261206100000_same_day_payments.sql …
+//   20261214100000_razorpay.sql, 20261214200000_manual_upi_cleanup.sql,
+//   app/api/razorpay/route.js
+//   payments_public_info · my_payment_options · my_wallet
+//   staff_set_order_payment · staff_payments_to_check · staff_wallet_overview
+//   staff_wallet_adjust · staff_wallet_hide · staff_pay_later_list / _set / _remove
 // ─────────────────────────────────────────────────────────────
 
 const P = {
@@ -29,8 +30,6 @@ const fmtDay = (ymd, addDays = 0) => {
   return d.toLocaleDateString("en-IN", { day: "numeric", month: "short" });
 };
 const errMsg = (e) => String((e && e.message) || e || "Something went wrong").replace(/^(INVALID_ORDER|NOT_FOUND|NOT_AUTHORIZED):\s*/, "");
-const isMobile = () => typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
-const isIOS = () => typeof navigator !== "undefined" && /iPad|iPhone|iPod/i.test(navigator.userAgent || "");
 
 // ── public settings (one fetch per page load, refreshed after 5 min) ──
 let infoCache = null;
@@ -48,7 +47,7 @@ function fetchInfo(supabase) {
   }
   return infoPromise;
 }
-// null until loaded; then { enabled, upiId, payeeName, startDate, strict, bannerUntil, topups }
+// null until loaded; then { enabled, startDate, strict, payLater, cash, bannerUntil, topups }
 export function usePaymentsInfo(supabase) {
   const [info, setInfo] = useState(infoCache);
   useEffect(() => {
@@ -70,31 +69,11 @@ export function usePaymentOptions(supabase, key) {
   return [opts, reload];
 }
 
-export const orderPayRef = (id) => "HT-" + String(id || "").slice(-6).toUpperCase();
-export function newTopupRef() {
-  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const buf = new Uint8Array(6);
-  try { crypto.getRandomValues(buf); } catch { for (let i = 0; i < 6; i++) buf[i] = Math.floor(Math.random() * 256); }
-  return "HTW-" + Array.from(buf, b => abc[b % abc.length]).join("");
-}
-
-// UPI deep links. The UPI ID stays unencoded (some apps reject "%40").
-export function upiLinks({ upiId, payeeName, amount, note }) {
-  const q = `pa=${upiId}&pn=${encodeURIComponent(payeeName || "Homely Tiffins")}&am=${(Number(amount) || 0).toFixed(2)}&cu=INR&tn=${encodeURIComponent(note || "")}`;
-  return {
-    any: "upi://pay?" + q,
-    gpay: (isIOS() ? "gpay://upi/pay?" : "tez://upi/pay?") + q,
-    phonepe: "phonepe://pay?" + q,
-    paytm: "paytmmp://pay?" + q,
-  };
-}
-
 // ─────────────────────────────────────────────
-// RAZORPAY (14 Dec 2026): when payments config has gateway "razorpay", "Pay now"
-// opens Razorpay Checkout. The server (/api/razorpay) creates the Razorpay order,
-// checks the payment and marks the order paid / credits the Wallet.
+// RAZORPAY (14 Dec 2026): "Pay online" opens Razorpay Checkout. The server
+// (/api/razorpay) creates the Razorpay order, checks the payment and marks the
+// order paid / credits the Wallet.
 // ─────────────────────────────────────────────
-export const isOnlineGateway = (info) => info?.gateway === "razorpay";
 export const RZP_CANCELLED = "RZP_CANCELLED";
 let rzpScript = null;
 function loadRazorpay() {
@@ -146,7 +125,30 @@ export async function payOnline(supabase, { kind, htId, amount, name, phone, des
 // After paying: the server checks the payment. placeFailed = the order couldn't be placed → refund.
 export const verifyOnline = (supabase, resp, placeFailed = false) => rzpApi(supabase, { action: "verify", ...resp, placeFailed });
 export const reconcileOnline = (supabase) => rzpApi(supabase, { action: "reconcile" });
-const paidOnline = (o) => o?.payMethod === "upi" && /^pay_/.test(o?.payRef || "");
+// Online orders are placed right after paying and marked paid a few seconds
+// later; one still waiting after this long most likely wasn't paid.
+const ONLINE_LATE_MS = 10 * 60 * 1000;
+export const onlineLate = (o) => o?.payMethod === "upi" && Date.now() - new Date(o.createdAt).getTime() > ONLINE_LATE_MS;
+
+// Staff dashboard: every 3 min ask the server to catch online payments whose
+// customer closed the app before we heard back, and refund paid orders that were
+// rejected or never placed. Runs while any dashboard tab is open.
+export function useRazorpayReconcile(supabase, enabled, onChanged) {
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    const run = async () => {
+      if (document.hidden) return;
+      try {
+        const r = await reconcileOnline(supabase);
+        if (alive && r.changed > 0 && onChanged) onChanged();
+      } catch (e) { console.warn("[razorpay reconcile]", e.message); }
+    };
+    run();
+    const t = setInterval(run, 3 * 60 * 1000);
+    return () => { alive = false; clearInterval(t); };
+  }, [enabled, supabase]); // eslint-disable-line react-hooks/exhaustive-deps
+}
 
 // What an order's payment looks like, also for orders placed a moment ago
 // (the customer can't read the orders table, so derive it from payMethod).
@@ -158,17 +160,18 @@ export function payStatusOf(o) {
   if (o.payMethod === "later") return "later";
   return null;
 }
-const METHOD_LABEL = { upi: "UPI", wallet: "WALLET", later: "PAY LATER", free: "FREE", cash: "CASH" };
+const METHOD_LABEL = { upi: "ONLINE", wallet: "WALLET", later: "PAY LATER", free: "FREE", cash: "CASH" };
 export function PayBadge({ order, style, customer = false }) {
   const st = payStatusOf(order);
   if (!st) return null;
-  const m = paidOnline(order) ? "ONLINE" : METHOD_LABEL[order.payMethod] || "";
+  const m = METHOD_LABEL[order.payMethod] || "";
   const cash = order.payMethod === "cash";
   const cfg = {
     paid:     { t: `PAID${m && m !== "PAY LATER" ? " · " + m : ""}`, c: P.green, bg: P.greenBg },
     to_check: cash
       ? (customer ? { t: "CASH ON DELIVERY", c: P.amber, bg: P.amberBg } : { t: "COLLECT CASH", c: P.amber, bg: P.amberBg })
-      : customer ? { t: "PAYMENT BEING CHECKED", c: P.amber, bg: P.amberBg } : { t: "PAYMENT TO CHECK", c: P.red, bg: P.redBg },
+      : customer ? { t: "CONFIRMING PAYMENT", c: P.amber, bg: P.amberBg }
+      : onlineLate(order) ? { t: "ONLINE · NOT PAID", c: P.red, bg: P.redBg } : { t: "ONLINE · CONFIRMING", c: P.amber, bg: P.amberBg },
     unpaid:   cash
       ? (customer ? { t: "CASH NOT RECEIVED", c: P.red, bg: P.redBg } : { t: "CASH NOT COLLECTED", c: P.red, bg: P.redBg })
       : customer ? { t: "PAYMENT NOT RECEIVED", c: P.red, bg: P.redBg } : { t: "NOT RECEIVED · TO COLLECT", c: P.red, bg: P.redBg },
@@ -176,99 +179,6 @@ export function PayBadge({ order, style, customer = false }) {
   }[st];
   if (!cfg) return null;
   return <span style={{ display: "inline-block", fontSize: 10.5, fontWeight: 800, letterSpacing: 0.3, color: cfg.c, background: cfg.bg, borderRadius: 20, padding: "3px 9px", whiteSpace: "nowrap", ...style }}>{cfg.t}</span>;
-}
-
-// ─────────────────────────────────────────────
-// UPI PAY SCREEN — app buttons, QR, UPI ID, "I've paid"
-// ─────────────────────────────────────────────
-export function UpiPayScreen({ info, amount, refCode, title, cancelLabel = "Cancel", onPaid, onCancel, wide = false }) {
-  const [qr, setQr] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState("");
-  const [copied, setCopied] = useState(false);
-  const links = upiLinks({ upiId: info.upiId, payeeName: info.payeeName, amount, note: refCode });
-  const mobile = isMobile();
-
-  useEffect(() => {
-    let alive = true;
-    QRCode.toDataURL(links.any, { margin: 1, width: 360, errorCorrectionLevel: "M", color: { dark: "#1A1208", light: "#FFFFFF" } })
-      .then(u => { if (alive) setQr(u); }).catch(() => {});
-    return () => { alive = false; };
-  }, [links.any]);
-  useEffect(() => {
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => { document.body.style.overflow = prev; };
-  }, []);
-
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(info.upiId); setCopied(true); setTimeout(() => setCopied(false), 1800); } catch { /* ignore */ }
-  };
-  const paid = async () => {
-    setErr(""); setBusy(true);
-    try { await onPaid(); } catch (e) { setErr(errMsg(e)); setBusy(false); }
-  };
-  const open = (href) => { try { window.location.href = href; } catch { /* ignore */ } };
-
-  const appBtn = { border: `1.5px solid ${P.border}`, borderRadius: 12, background: "#fff", padding: "13px 6px", fontFamily: "inherit", fontWeight: 800, fontSize: 14, color: P.ink, cursor: "pointer" };
-  const qrBox = qr && (
-    <div style={{ textAlign: "center" }}>
-      <img src={qr} alt={`UPI QR code to pay ${fmtRs(amount)} to Homely Tiffins`} style={{ width: wide && !mobile ? 230 : 190, height: "auto", border: `1px solid ${P.border}`, borderRadius: 12, padding: 6, background: "#fff" }} />
-      <div style={{ fontSize: 12, color: P.inkMid, marginTop: 6, lineHeight: 1.45 }}>
-        {mobile
-          ? <>On this phone? <a href={qr} download={`homely-pay-${refCode}.png`} style={{ color: P.orange, fontWeight: 800 }}>Save the QR</a>, then in your UPI app tap <b>Scan → upload from gallery</b>.</>
-          : <>Scan with GPay, PhonePe, Paytm or any UPI app.</>}
-      </div>
-    </div>
-  );
-
-  // Portal: the checkout sheet scrolls and animates, which would trap a fixed overlay inside it.
-  return createPortal(
-    <div role="dialog" aria-modal="true" aria-label="Pay by UPI" style={{ position: "fixed", inset: 0, zIndex: 900, background: "rgba(26,18,8,0.55)", overflowY: "auto", WebkitOverflowScrolling: "touch" }}>
-      <div style={{ maxWidth: 440, margin: mobile ? "0 auto" : "32px auto", minHeight: mobile ? "100%" : undefined, background: P.cream, borderRadius: mobile ? 0 : 18, padding: "22px 18px 26px", boxShadow: "0 12px 40px rgba(0,0,0,0.25)", fontFamily: "'Nunito', system-ui, sans-serif", color: P.ink }}>
-        <div style={{ textAlign: "center" }}>
-          <div style={{ fontSize: 12.5, color: P.inkLight }}>{title || "Homely Tiffins"} · {refCode}</div>
-          <div style={{ fontFamily: SERIF, fontWeight: 800, fontSize: 38, color: P.brown, margin: "2px 0" }}>{fmtRs(amount)}</div>
-          <div style={{ fontSize: 13, color: P.inkMid }}>to <b>{info.payeeName || "Homely Tiffins"}</b></div>
-        </div>
-
-        {mobile && (
-          <>
-            <div style={{ fontSize: 13, color: P.inkMid, textAlign: "center", margin: "16px 0 8px" }}>Tap your UPI app. The amount and order number are filled in for you.</div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-              <button type="button" style={appBtn} onClick={() => open(links.gpay)}>GPay</button>
-              <button type="button" style={appBtn} onClick={() => open(links.phonepe)}>PhonePe</button>
-              <button type="button" style={appBtn} onClick={() => open(links.paytm)}>Paytm</button>
-              <button type="button" style={appBtn} onClick={() => open(links.any)}>Other UPI app</button>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, margin: "16px 0 12px", color: P.inkLight, fontSize: 12 }}>
-              <div style={{ flex: 1, height: 1, background: P.border }} />or scan the QR<div style={{ flex: 1, height: 1, background: P.border }} />
-            </div>
-          </>
-        )}
-        <div style={{ marginTop: mobile ? 0 : 18 }}>{qrBox}</div>
-
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, border: `1px solid ${P.border}`, background: "#fff", borderRadius: 10, padding: "10px 12px", marginTop: 14, fontSize: 13.5 }}>
-          <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>UPI ID: <b>{info.upiId}</b></span>
-          <button type="button" onClick={copy} style={{ border: "none", background: "none", color: P.orange, fontWeight: 800, fontSize: 13, cursor: "pointer", fontFamily: "inherit", flexShrink: 0 }}>{copied ? "Copied ✓" : "Copy"}</button>
-        </div>
-        <div style={{ fontSize: 12, color: P.inkMid, marginTop: 6, lineHeight: 1.45 }}>
-          Paying to the UPI ID by hand? Please write <b>{refCode}</b> in the note so we can match your payment.
-        </div>
-
-        <div style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: 0.8, textTransform: "uppercase", color: P.inkMid, margin: "18px 0 8px" }}>After paying</div>
-        {err && <div style={{ background: P.redBg, color: P.red, borderRadius: 10, padding: "9px 11px", fontSize: 13, fontWeight: 600, marginBottom: 10, lineHeight: 1.4 }}>{err}</div>}
-        <button type="button" onClick={paid} disabled={busy} style={{ display: "block", width: "100%", border: "none", borderRadius: 12, padding: 15, background: busy ? "#7FA595" : P.green, color: "#fff", fontFamily: "inherit", fontWeight: 800, fontSize: 16, cursor: busy ? "wait" : "pointer" }}>
-          {busy ? "Please wait…" : `✓ I've paid ${fmtRs(amount)}`}
-        </button>
-        <div style={{ fontSize: 12, color: P.inkLight, textAlign: "center", marginTop: 8, lineHeight: 1.45 }}>
-          Tap only after the money has gone. We check every payment.<br />Payment didn't go through? Just try your UPI app again.
-        </div>
-        <button type="button" onClick={onCancel} disabled={busy} style={{ display: "block", margin: "14px auto 0", border: "none", background: "none", color: P.inkMid, fontFamily: "inherit", fontWeight: 700, fontSize: 14, cursor: "pointer", padding: 8 }}>{cancelLabel}</button>
-      </div>
-    </div>,
-    document.body
-  );
 }
 
 // ─────────────────────────────────────────────
@@ -283,7 +193,7 @@ export function payChoices(info, opts, total, signedIn) {
   const plLeft = pl.reason === "ok" ? Number(pl.limit || 0) - Number(pl.due || 0) : Infinity;
   return {
     walletOk: !!(signedIn && wallet && bal >= total),
-    walletBal: bal, walletPending: Number(wallet?.pending || 0),
+    walletBal: bal,
     laterShown: !!pl.allowed,
     laterOk: !!pl.allowed && total <= plLeft,
     laterInfo: pl,
@@ -326,16 +236,16 @@ export function PaymentChoice({ info, opts, total, value, onChange, signedIn, on
   if (!signedIn) walletDesc = <>Order daily? Add money once and pay in one tap. {onSignIn && link("Sign in to use it →", onSignIn)}</>;
   else if (!opts) walletDesc = "Checking your balance…";
   else if (c.walletOk) walletDesc = <>{fmtRs(total)} will be taken · <b>{fmtRs(c.walletBal - total)} left</b> after this order</>;
-  else walletDesc = <>Balance {fmtRs(c.walletBal)}{c.walletPending > 0 ? ` (+${fmtRs(c.walletPending)} being checked)` : ""} · {onTopUp ? link("Add money →", onTopUp) : "add money in My Homely"}</>;
+  else walletDesc = <>Balance {fmtRs(c.walletBal)} · {onTopUp ? link("Add money →", onTopUp) : "add money in My Homely"}</>;
 
   let laterDesc = null;
   if (c.laterShown) {
-    if (pl.reason === "before_start") laterDesc = <>Available till {fmtDay(pl.until, -1)}. From {fmtDay(pl.until)}, please pay by UPI or Homely Wallet.</>;
+    if (pl.reason === "before_start") laterDesc = <>Available till {fmtDay(pl.until, -1)}. From {fmtDay(pl.until)}, please pay online, by Homely Wallet or cash.</>;
     else if (pl.reason === "ok") laterDesc = c.laterOk
       ? <>{fmtRs(pl.due)} due so far · limit {fmtRs(pl.limit)}. Please clear it every week.</>
       : Number(pl.due || 0) > 0
-        ? <>Over your limit of {fmtRs(pl.limit)}: {fmtRs(pl.due)} is due already. Please clear it, or pay this order by UPI or Wallet.</>
-        : <>This order is over your pay-later limit of {fmtRs(pl.limit)}. Please pay it by UPI or Wallet.</>;
+        ? <>Over your limit of {fmtRs(pl.limit)}: {fmtRs(pl.due)} is due already. Please clear it, or pay this order another way.</>
+        : <>This order is over your pay-later limit of {fmtRs(pl.limit)}. Please pay it another way.</>;
     else laterDesc = "Pay at delivery or later.";
   }
 
@@ -343,9 +253,7 @@ export function PaymentChoice({ info, opts, total, value, onChange, signedIn, on
     <div style={{ marginTop: 16 }}>
       <div style={{ fontSize: 11.5, fontWeight: 800, letterSpacing: 0.8, textTransform: "uppercase", color: P.inkMid, marginBottom: 8 }}>How will you pay?</div>
       {c.walletOk && opt("wallet", true, <>Homely Wallet {pill(fmtRs(c.walletBal) + " balance", P.green, P.greenBg)}</>, walletDesc)}
-      {isOnlineGateway(info)
-        ? opt("upi", true, "Pay online now", "UPI (GPay, PhonePe, Paytm…), cards or net banking · secure payment by Razorpay")
-        : opt("upi", true, "Pay now with UPI", "GPay, PhonePe, Paytm or any UPI app · or scan our QR")}
+      {opt("upi", true, "Pay online now", "UPI (GPay, PhonePe, Paytm…), cards or net banking · secure payment by Razorpay")}
       {c.cashOk && opt("cash", true, "Cash on delivery", <>Pay <b>{fmtRs(total)} in cash</b> when your food arrives. Please keep change ready.</>)}
       {!c.walletOk && opt("wallet", false, <>Homely Wallet {signedIn && opts ? pill(fmtRs(c.walletBal), P.orange, P.orangeBg) : null}</>, walletDesc)}
       {c.laterShown && opt("later", c.laterOk, <>Pay later {pl.reason === "ok" && pill("Allowed for you", P.blue, P.blueBg)}</>, laterDesc)}
@@ -361,7 +269,7 @@ export function confirmLabel(method, total) {
 }
 
 // Order page: what happened to the payment
-export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi, online = false }) {
+export function OrderPaymentNote({ order, wide, onOpenWallet, onPayOnline }) {
   const st = payStatusOf(order);
   if (!st) return null;
   const box = { borderRadius: 12, padding: "12px 14px", marginBottom: wide ? 18 : 16, fontSize: wide ? 14 : 13, lineHeight: 1.5 };
@@ -381,8 +289,8 @@ export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi, online
       <div style={{ ...box, background: "#FFF8E1", border: "1.5px solid #EFD27A", color: "#5C4600" }}>
         💵 <b>Cash on delivery: {fmtRs(order.total)}</b><br />
         Please pay the delivery person when your food arrives. Keep change ready if you can.
-        {onPayByUpi && order.status !== "delivered" && (
-          <div style={{ marginTop: 6, fontSize: wide ? 13 : 12.5 }}>{online ? "Want to pay online instead? " : "Want to pay by UPI instead? "}<span role="link" tabIndex={0} onClick={onPayByUpi} onKeyDown={(e) => { if (e.key === "Enter") onPayByUpi(); }} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Pay {fmtRs(order.total)} {online ? "online" : "by UPI"}</span></div>
+        {onPayOnline && order.status !== "delivered" && (
+          <div style={{ marginTop: 6, fontSize: wide ? 13 : 12.5 }}>Want to pay online instead? <span role="link" tabIndex={0} onClick={onPayOnline} onKeyDown={(e) => { if (e.key === "Enter") onPayOnline(); }} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Pay {fmtRs(order.total)} online</span></div>
         )}
       </div>
     );
@@ -393,27 +301,22 @@ export function OrderPaymentNote({ order, wide, onOpenWallet, onPayByUpi, online
         <b>{fmtRs(order.total)} is back in your Homely Wallet.</b> You can use it on your next order.
       </div>
     );
-    if (paidOnline(order) && st === "paid") return (
+    if (order.payMethod === "upi" && st === "paid") return (
       <div style={{ ...box, background: P.amberBg, border: "1px solid #F3D98B", color: P.amber }}>
         <b>Your {fmtRs(order.total)} is being refunded</b> to the account you paid from. It usually reaches you in 5–7 working days. Questions? Call <a href="tel:8006222000" style={{ color: P.amber }}>8006222000</a>.
-      </div>
-    );
-    if (order.payMethod === "upi" && (st === "paid" || st === "to_check")) return (
-      <div style={{ ...box, background: P.amberBg, border: "1px solid #F3D98B", color: P.amber }}>
-        <b>Paid {fmtRs(order.total)} by UPI for this order?</b> Call us on <a href="tel:8006222000" style={{ color: P.amber }}>8006222000</a> and we'll sort it out.
       </div>
     );
     return null;
   }
   if (st === "paid") return (
     <div style={{ ...box, background: P.greenBg, border: "1px solid #B9DCCB", color: P.green }}>
-      <b>✓ Paid</b>{order.payMethod === "wallet" ? " from your Homely Wallet" : order.payMethod === "upi" ? (paidOnline(order) ? " online" : " by UPI") : ""}. Thank you!
+      <b>✓ Paid</b>{order.payMethod === "wallet" ? " from your Homely Wallet" : order.payMethod === "upi" ? " online" : ""}. Thank you!
+      {order.payMethod === "upi" && onOpenWallet && <div style={{ marginTop: 8, color: P.inkMid }}>Order daily? <span role="link" tabIndex={0} onClick={onOpenWallet} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Use the Homely Wallet</span> and pay in one tap, with bonus money on bigger top-ups.</div>}
     </div>
   );
   if (st === "to_check") return (
     <div style={{ ...box, background: P.amberBg, border: "1px solid #F3D98B", color: P.amber }}>
-      <b>Payment being checked.</b> This changes to ✓ Paid as soon as we see your {fmtRs(order.total)}, usually within a few minutes.
-      {onOpenWallet && <div style={{ marginTop: 8, color: P.inkMid }}>Order daily? <span role="link" tabIndex={0} onClick={onOpenWallet} style={{ color: P.orange, fontWeight: 800, cursor: "pointer" }}>Use the Homely Wallet</span> and pay in one tap, with bonus money on bigger top-ups.</div>}
+      <b>Confirming your payment…</b> This changes to ✓ Paid in a moment. If money left your account but this doesn't change in 10 minutes, call us on <a href="tel:8006222000" style={{ color: P.amber }}>8006222000</a>.
     </div>
   );
   if (st === "unpaid") return (
@@ -440,7 +343,7 @@ export function PaymentsBanner({ info, todayYmd, onWallet, wide }) {
         {started ? "Now: pay when you order 🙏" : `From ${fmtDay(info.startDate)}, pay when you order 🙏`}
       </div>
       <p style={{ fontSize: wide ? 14 : 13, color: P.inkMid, marginTop: 6, lineHeight: 1.5 }}>
-        No more weekly or monthly bills. Pay by <b>UPI</b> at checkout, or add money to your <b>Homely Wallet</b> once and order in one tap all month.
+        No more weekly or monthly bills. <b>Pay online</b> at checkout (UPI, cards or net banking), pay <b>cash on delivery</b>, or add money to your <b>Homely Wallet</b> once and order in one tap all month.
         {t2000 && Number(t2000.bonus) > 0 && <> Top up {fmtRs(2000)} and get <b>{fmtRs(t2000.bonus)} extra</b>.</>}
       </p>
       {onWallet && (
@@ -459,7 +362,6 @@ export function WalletPanel({ supabase, wide = false }) {
   const [w, setW] = useState(null);
   const [err, setErr] = useState("");
   const [amount, setAmount] = useState(2000);
-  const [paying, setPaying] = useState(null); // { amount, ref }
   const [payBusy, setPayBusy] = useState(false); // Razorpay open
   const [note, setNote] = useState("");
 
@@ -469,27 +371,15 @@ export function WalletPanel({ supabase, wide = false }) {
     if (error) setErr(errMsg(error)); else setW(data);
   }, [supabase]);
   useEffect(() => { load(); }, [load]);
-  // While a top-up is being checked, look again every 20 s and when the page comes back.
-  const hasPending = (w?.entries || []).some(e => e.status === "pending");
-  useEffect(() => {
-    if (!hasPending) return;
-    const t = setInterval(() => { if (!document.hidden) load(); }, 20000);
-    const onVis = () => { if (!document.hidden) load(); };
-    document.addEventListener("visibilitychange", onVis);
-    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
-  }, [hasPending, load]);
-  useEffect(() => { if (!hasPending && note && w) setNote(""); }, [hasPending]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!info) return <div style={{ padding: 28, textAlign: "center", color: P.inkMid, fontSize: 13 }}>Loading…</div>;
   if (!info.enabled) return <div style={{ padding: 20, color: P.inkMid, fontSize: 14 }}>Homely Wallet isn't available yet.</div>;
   const topups = (info.topups || []).map(t => ({ amount: Number(t.amount), bonus: Number(t.bonus) || 0 }));
   const sel = topups.find(t => t.amount === amount) || topups[topups.length - 1];
   const bal = Number(w?.balance || 0);
-  const entries = w?.entries || [];
-  const pending = entries.filter(e => e.status === "pending");
+  const entries = (w?.entries || []).filter(e => e.status === "confirmed");
   const pl = w?.payLater;
 
-  const online = isOnlineGateway(info);
   const topUpOnline = async (amt) => {
     setErr(""); setNote(""); setPayBusy(true);
     try {
@@ -505,27 +395,15 @@ export function WalletPanel({ supabase, wide = false }) {
     setPayBusy(false);
   };
 
-  const onPaid = async () => {
-    const { error } = await supabase.rpc("my_wallet_topup", { p_amount: paying.amount, p_ref: paying.ref });
-    if (error) throw error;
-    setPaying(null);
-    setNote(`Thanks! We're checking your ${fmtRs(paying.amount)}. It shows in your balance once confirmed, usually within a few minutes.`);
-    load();
-  };
-
   return (
     <div>
-      {paying && (
-        <UpiPayScreen info={info} amount={paying.amount} refCode={paying.ref} title="Homely Wallet top-up" wide={wide}
-          onPaid={onPaid} onCancel={() => setPaying(null)} />
-      )}
       {err && <div style={{ background: P.redBg, color: P.red, borderRadius: 10, padding: "9px 11px", fontSize: 13, marginBottom: 12 }}>{err} <button type="button" onClick={load} style={{ border: "none", background: "none", color: P.red, fontWeight: 800, textDecoration: "underline", cursor: "pointer", fontFamily: "inherit" }}>Try again</button></div>}
 
       <div style={{ background: "linear-gradient(135deg,#4A2C1F,#7A4A2A)", color: "#fff", borderRadius: 18, padding: "18px 18px 16px", marginBottom: 16 }}>
         <div style={{ fontSize: 12, opacity: 0.8, fontWeight: 700, letterSpacing: 0.6, textTransform: "uppercase" }}>Balance</div>
         <div style={{ fontFamily: SERIF, fontWeight: 800, fontSize: 38, margin: "2px 0" }}>{w ? fmtRs(bal) : "…"}</div>
         <div style={{ fontSize: 13, opacity: 0.88 }}>
-          {pending.length > 0 ? `${fmtRs(pending.reduce((s, e) => s + Number(e.amount), 0))} being checked` : bal > 0 ? "Pick “Homely Wallet” at checkout to pay in one tap." : "Add money once, then order in one tap."}
+          {bal > 0 ? "Pick “Homely Wallet” at checkout to pay in one tap." : "Add money once, then order in one tap."}
         </div>
       </div>
 
@@ -547,13 +425,13 @@ export function WalletPanel({ supabase, wide = false }) {
       </div>
       {sel && (
         <button type="button" disabled={payBusy}
-          onClick={() => { if (online) topUpOnline(sel.amount); else { setNote(""); setPaying({ amount: sel.amount, ref: newTopupRef() }); } }}
+          onClick={() => topUpOnline(sel.amount)}
           style={{ display: "block", width: "100%", border: "none", borderRadius: 12, padding: 14, background: P.orange, color: "#fff", fontFamily: "inherit", fontWeight: 800, fontSize: 15.5, cursor: payBusy ? "wait" : "pointer", opacity: payBusy ? 0.7 : 1, boxShadow: "0 4px 12px rgba(232,120,26,.3)" }}>
-          {payBusy ? "Opening payment…" : `Add ${fmtRs(sel.amount)} ${online ? "online" : "via UPI"}${sel.bonus > 0 ? ` · get ${fmtRs(sel.amount + sel.bonus)}` : ""}`}
+          {payBusy ? "Opening payment…" : `Add ${fmtRs(sel.amount)} online${sel.bonus > 0 ? ` · get ${fmtRs(sel.amount + sel.bonus)}` : ""}`}
         </button>
       )}
       <div style={{ fontSize: 12, color: P.inkLight, marginTop: 8, lineHeight: 1.45 }}>
-        {online ? "Pay by UPI, card or net banking (secure payment by Razorpay). The money shows in your balance straight away." : "Your balance goes up once we've checked the payment."} Wallet money is used only for Homely orders.
+        Pay by UPI, card or net banking (secure payment by Razorpay). The money shows in your balance straight away. Wallet money is used only for Homely orders.
       </div>
 
       {pl && pl.reason === "ok" && (
@@ -574,12 +452,9 @@ export function WalletPanel({ supabase, wide = false }) {
                   <div style={{ color: P.ink, fontWeight: 600 }}>{KIND_LABEL[e.kind] || e.kind}{e.orderId ? ` #${String(e.orderId).slice(-6).toUpperCase()}` : ""}</div>
                   <div style={{ fontSize: 11.5, color: P.inkLight }}>
                     {new Date(e.date).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" })}
-                    {e.status === "pending" ? " · being checked" : e.status === "rejected" ? " · payment not found" : ""}
                   </div>
                 </div>
-                {e.status === "pending" ? <span style={{ fontSize: 10.5, fontWeight: 800, color: P.orangeDeep, background: P.orangeBg, borderRadius: 20, padding: "2px 8px" }}>PENDING</span>
-                  : e.status === "rejected" ? <span style={{ fontSize: 13, fontWeight: 800, color: P.inkLight, textDecoration: "line-through" }}>{fmtRs(amt)}</span>
-                  : <span style={{ fontWeight: 800, color: amt >= 0 ? P.green : P.ink, whiteSpace: "nowrap" }}>{amt >= 0 ? "+" : "−"}{fmtRs(Math.abs(amt))}</span>}
+                <span style={{ fontWeight: 800, color: amt >= 0 ? P.green : P.ink, whiteSpace: "nowrap" }}>{amt >= 0 ? "+" : "−"}{fmtRs(Math.abs(amt))}</span>
               </div>
             );
           })}
@@ -589,57 +464,26 @@ export function WalletPanel({ supabase, wide = false }) {
 }
 
 // ─────────────────────────────────────────────
-// OWNER — Orders tab: payments to check (UPI orders + Wallet top-ups)
+// OWNER — Payments tab: today's totals, cash to collect, online payments
+// that never got confirmed
 // ─────────────────────────────────────────────
-// toCheckOrders (optional): every UPI order still waiting for a check, from any
-// day — given by the dashboard so older ones don't drop off after midnight.
-// onChanged: tells the dashboard to refresh its count after a top-up check.
-export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayment, onChanged, C }) {
-  const [wallet, setWallet] = useState(null);
+// toCheckOrders (optional): every order still waiting (cash not marked, online
+// not confirmed), from any day — given by the dashboard so older ones don't drop
+// off after midnight. Online orders show here only once they're late
+// (onlineLate): normally Razorpay confirms them within seconds.
+export function OwnerPaymentsStrip({ orders, toCheckOrders, onSetPayment, C }) {
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
   const [last, setLast] = useState(null); // { id, name, label } — the order just marked, for Undo
-  const load = useCallback(async () => {
-    const { data, error } = await supabase.rpc("staff_wallet_overview");
-    if (!error) setWallet(data);
-  }, [supabase]);
-  useEffect(() => {
-    load();
-    const t = setInterval(() => { if (!document.hidden) load(); }, 20000);
-    const onVis = () => { if (!document.hidden) load(); };
-    document.addEventListener("visibilitychange", onVis);
-    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
-  }, [load]);
-  // Razorpay: every 3 min, mark paid the online payments whose customer closed the
-  // app before we heard back, and refund paid orders that were rejected / never placed.
-  const payInfo = usePaymentsInfo(supabase);
-  const online = isOnlineGateway(payInfo);
-  useEffect(() => {
-    if (!online) return;
-    let alive = true;
-    const run = async () => {
-      if (document.hidden) return;
-      try {
-        const r = await reconcileOnline(supabase);
-        if (alive && r.changed > 0) { load(); if (onChanged) onChanged(); }
-      } catch (e) { console.warn("[razorpay reconcile]", e.message); }
-    };
-    run();
-    const t = setInterval(run, 3 * 60 * 1000);
-    return () => { alive = false; clearInterval(t); };
-  }, [online, supabase]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const live = (orders || []).filter(o => o.status !== "rejected");
   const sum = (f) => live.filter(f).reduce((s, o) => s + (Number(o.total) || 0), 0);
   const waiting = (toCheckOrders || live.filter(o => payStatusOf(o) === "to_check"))
     .slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
-  const toCheck = waiting.filter(o => o.payMethod !== "cash");
+  const notConfirmed = waiting.filter(o => o.payMethod === "upi" && onlineLate(o));
   const toCollect = waiting.filter(o => o.payMethod === "cash");
-  const toCheckSum = toCheck.reduce((s, o) => s + (Number(o.total) || 0), 0);
   const toCollectSum = toCollect.reduce((s, o) => s + (Number(o.total) || 0), 0);
-  const pendingTopups = wallet?.pending || [];
-  const topupSum = pendingTopups.reduce((s, t) => s + (Number(t.amount) || 0), 0);
-  if (!live.some(o => o.payMethod) && pendingTopups.length === 0 && waiting.length === 0) return null;
+  if (!live.some(o => o.payMethod) && waiting.length === 0) return null;
   const todayKey = new Date().toDateString();
   const whenText = (d) => {
     const dt = new Date(d);
@@ -647,7 +491,6 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
     return dt.toDateString() === todayKey ? time : `${dt.toLocaleDateString("en-IN", { day: "numeric", month: "short" })}, ${time}`;
   };
   const isOld = (o) => new Date(o.createdAt).toDateString() !== todayKey;
-  const olderCount = toCheck.filter(isOld).length;
   const olderCash = toCollect.filter(isOld).length;
   const statusText = (o) => o.status === "delivered" ? " · delivered" : o.status ? ` · ${o.status}` : "";
 
@@ -656,12 +499,6 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
     try { await fn(); } catch (e) { setErr(errMsg(e)); }
     setBusy("");
   };
-  const checkTopup = (id, ok) => act(id, async () => {
-    const { error } = await supabase.rpc("staff_wallet_check", { p_id: id, p_ok: ok });
-    if (error) throw error;
-    await load();
-    if (onChanged) onChanged();
-  });
 
   const pill = (t, col, bg) => <span style={{ fontSize: 11.5, fontWeight: 800, color: col, background: bg, borderRadius: 20, padding: "4px 10px", whiteSpace: "nowrap" }}>{t}</span>;
   const btn = (label, onClick, tone, key) => (
@@ -683,7 +520,6 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
         <span style={{ fontSize: 13, fontWeight: 800, color: C.ink, marginRight: 4 }}>💳 Payments today</span>
         {pill(`Paid ${fmtRs(sum(o => payStatusOf(o) === "paid"))}`, P.green, P.greenBg)}
-        {pill(`UPI to check ${fmtRs(toCheckSum + topupSum)}`, P.orangeDeep, P.orangeBg)}
         {pill(`Cash to collect ${fmtRs(toCollectSum)}`, "#7A5A00", "#FFF3CD")}
         {pill(`Pay later ${fmtRs(sum(o => payStatusOf(o) === "later"))}`, P.blue, P.blueBg)}
         {pill(`Not paid ${fmtRs(sum(o => payStatusOf(o) === "unpaid"))}`, P.red, P.redBg)}
@@ -713,23 +549,16 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
             ]))}
         </div>
       )}
-      {(toCheck.length > 0 || pendingTopups.length > 0) && (
+      {notConfirmed.length > 0 && (
         <div style={{ marginTop: 10 }}>
-          <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>📱 UPI: check in your UPI app, then tap</div>
-          {olderCount > 0 && (
-            <div style={{ fontSize: 12, color: P.red, background: P.redBg, borderRadius: 8, padding: "6px 9px", margin: "6px 0 4px", lineHeight: 1.4 }}>
-              {olderCount} from earlier days still not checked. Unchecked orders never show up in Credit, so please clear them.
-            </div>
-          )}
-          {toCheck.map(o => row(o.id, `${o.customerName || "Customer"} · ${o.tower || ""}-${o.flat || ""}`,
-            `Order ${orderPayRef(o.id)} · ${whenText(o.createdAt)}${o.status === "delivered" ? " · delivered" : ""}`, o.total, [
+          <div style={{ fontSize: 11, fontWeight: 800, color: C.inkMid, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 2 }}>⚠ Online payment not confirmed ({notConfirmed.length})</div>
+          <div style={{ fontSize: 12, color: P.red, background: P.redBg, borderRadius: 8, padding: "6px 9px", margin: "6px 0 4px", lineHeight: 1.4 }}>
+            Razorpay hasn't confirmed these, so they're most likely not paid. Collect the money at delivery (Not received) or, if Razorpay shows the payment, tap Mark paid.
+          </div>
+          {notConfirmed.map(o => row(o.id, `${o.customerName || "Customer"} · ${o.tower || ""}-${o.flat || ""}`,
+            `Online · ${whenText(o.createdAt)}${statusText(o)}`, o.total, [
               btn("Not received", () => act(o.id, async () => { await onSetPayment(o.id, "unpaid"); setLast({ id: o.id, label: `${o.customerName || "Order"} ${fmtRs(o.total)} marked not received.` }); }), "no", o.id),
               btn("Mark paid", () => act(o.id, async () => { await onSetPayment(o.id, "paid"); setLast({ id: o.id, label: `✓ ${o.customerName || "Order"} ${fmtRs(o.total)} marked paid.` }); }), "ok", o.id),
-            ]))}
-          {pendingTopups.map(t => row(t.id, `Wallet top-up · ${t.name || t.phone}${t.tower ? ` · ${t.tower}-${t.flat || ""}` : ""}`,
-            `${t.ref} · ${new Date(t.date).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}${Number(t.bonus) > 0 ? ` · +${fmtRs(t.bonus)} bonus when confirmed` : ""}`, t.amount, [
-              btn("Not received", () => checkTopup(t.id, false), "no", t.id),
-              btn("Mark paid", () => checkTopup(t.id, true), "ok", t.id),
             ]))}
         </div>
       )}
@@ -737,7 +566,7 @@ export function OwnerPaymentsStrip({ supabase, orders, toCheckOrders, onSetPayme
   );
 }
 
-// "Last payment pending": the customer has an earlier UPI or cash order marked
+// "Last payment pending": the customer has an earlier online or cash order marked
 // not received / not collected, still owes money, and has ordered again.
 // flags: { [phone]: { due, orders: [{ id, method, total, date, created_at }] } } from staff_payments_to_check.
 export function payFlagFor(flags, order) {
@@ -764,7 +593,7 @@ export function PayPendingBand({ flag, onMarkPaid, style }) {
       <div style={{ fontWeight: 800 }}>⚠ LAST PAYMENT PENDING · {fmtRs(flag.due)} due</div>
       {flag.orders.map(u => (
         <div key={u.id} style={{ fontSize: 11.5, opacity: 0.92, marginTop: 1 }}>
-          {u.method === "cash" ? "Cash" : "UPI"} {fmtRs(u.total)} {u.method === "cash" ? "not collected" : "not received"} ({day(u)})
+          {u.method === "cash" ? "Cash" : "Online"} {fmtRs(u.total)} {u.method === "cash" ? "not collected" : "not received"} ({day(u)})
           {onMarkPaid && (
             <button type="button" disabled={!!busy} onClick={() => mark(u.id)}
               style={{ border: "none", background: "none", color: "#FFD08A", fontWeight: 800, fontSize: 11.5, textDecoration: "underline", cursor: busy ? "wait" : "pointer", fontFamily: "inherit", padding: 0, marginLeft: 8 }}>
@@ -822,8 +651,8 @@ export function OrderCardPayment({ order, onSetPayment }) {
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
       <PayBadge order={order} />
-      {canMark && (st === "to_check" || st === "unpaid") && b("Mark paid", "paid", "ok")}
-      {canMark && st === "to_check" && b("Not received", "unpaid", "no")}
+      {canMark && ((st === "to_check" && onlineLate(order)) || st === "unpaid") && b("Mark paid", "paid", "ok")}
+      {canMark && st === "to_check" && onlineLate(order) && b("Not received", "unpaid", "no")}
       {canMark && st === "later" && b("Paid now", "paid", "ok")}
       {canMark && undoTo && undoTo !== st && (
         <button type="button" disabled={busy} onClick={() => run(undoTo, true)}
@@ -928,7 +757,7 @@ export function OwnerPaymentsCenter({ supabase, C }) {
     <div style={{ padding: "16px 0" }}>
       {info && (
         <div className="ht-card" style={{ padding: "12px 14px", fontSize: 12.5, color: C.inkMid, lineHeight: 1.6 }}>
-          UPI ID <b style={{ color: C.ink }}>{info.upiId}</b> · Pay-now starts <b style={{ color: C.ink }}>{fmtDay(info.startDate)}</b>
+          Online payments by Razorpay · Pay-now starts <b style={{ color: C.ink }}>{fmtDay(info.startDate)}</b>
           {info.strict ? " (on)" : info.payLater === false ? "" : ` — until then everyone can still pick Pay later`}
           {info.payLater === false && <> · <b style={{ color: P.red }}>Pay later is stopped for everyone</b> (the list below is kept for later)</>} · Top-ups {(info.topups || []).map(t => `${fmtRs(t.amount)}${Number(t.bonus) ? ` +${fmtRs(t.bonus)}` : ""}`).join(", ")}
         </div>
@@ -936,7 +765,7 @@ export function OwnerPaymentsCenter({ supabase, C }) {
       {err && <div style={{ background: C.redLight, color: C.red, borderRadius: 8, padding: "8px 10px", fontSize: 12.5, marginTop: 10 }}>{err}</div>}
 
       <div style={h}>🕒 Pay later customers</div>
-      <div style={sub}>From {info ? fmtDay(info.startDate) : "the start date"}, only these customers see “Pay later” at checkout (signed in to My Homely), up to their limit. Everyone else pays by UPI or Wallet. Old dues stay in the Credit tab.</div>
+      <div style={sub}>From {info ? fmtDay(info.startDate) : "the start date"}, only these customers see “Pay later” at checkout (signed in to My Homely), up to their limit. Everyone else pays online, by Wallet or cash. Old dues stay in the Credit tab.</div>
       <div className="ht-card" style={{ padding: "4px 14px" }}>
         {!list ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>Loading…</div>
           : list.length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No one yet.</div>
@@ -974,13 +803,8 @@ export function OwnerPaymentsCenter({ supabase, C }) {
       </div>
 
       <div style={h}>👛 Homely Wallets</div>
-      <div style={sub}>Customers' prepaid balances. Top-ups waiting for a check also show in the list above.</div>
+      <div style={sub}>Customers' prepaid balances. Online top-ups are added straight away.</div>
       <div className="ht-card" style={{ padding: "4px 14px" }}>
-        {(wallet?.pending || []).map(t => (
-          <div key={t.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "9px 0", borderBottom: `1px solid ${C.border}`, fontSize: 13 }}>
-            <span>⏳ {t.name || t.phone} · {t.ref}</span><b style={{ color: P.orangeDeep }}>{fmtRs(t.amount)} to check</b>
-          </div>
-        ))}
         {!wallet ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>Loading…</div>
           : allBalances.length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No Wallet money yet.</div>
           : shownBalances.length === 0 ? <div style={{ padding: 12, fontSize: 13, color: C.inkMid }}>No one to show. Everyone with ₹0 has been removed.</div>
