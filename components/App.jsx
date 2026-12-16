@@ -3193,6 +3193,36 @@ function markPayPopupSeen() {
   try { localStorage.setItem(PAY_POSTER_SEEN_KEY, todayStr()); } catch { /* storage blocked */ }
 }
 
+// ─────────────────────────────────────────────
+// RATE-DELIVERY-TIME POSTER — after every order, before the Reward Points pop-up.
+// Asks customers to rate the delivery time of their last order, so the owner
+// can see where deliveries lag. public/rate-delivery-popup.jpg (✕ and "Got it" drawn in).
+// Art source: homely web app data\delivery-delay-mockup\poster2.html. Turn off with RATE_POSTER_ON = false.
+// ─────────────────────────────────────────────
+const RATE_POSTER_ON = true;
+const RATE_POSTER_ALT = "One small request: rate your last delivery time. Every rating shows us exactly where we're lagging, so we can fix it faster for you. It takes 5 seconds. How to rate: 1. After delivery, open homelytiffins.com and tap Order Now button. 2. You'll see “How was your last meal?”. 3. Tap the Delivery Time stars and submit. Thank you for helping us serve you better.";
+
+function RatePosterPopup({ onClose }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const hit = { position: "absolute", background: "transparent", border: "none", padding: 0, cursor: "pointer" };
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Rate your delivery time" data-testid="rate-poster-popup"
+      onClick={e => { if (e.target === e.currentTarget) onClose(); }}
+      style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
+      <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
+        <img src="/rate-delivery-popup.jpg" alt={RATE_POSTER_ALT} width={720} height={1004}
+          style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
+        <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
+        <button type="button" aria-label="Got it" onClick={onClose} style={{ ...hit, left: "5%", right: "5%", top: "89.5%", height: "6.5%" }} />
+      </div>
+    </div>
+  );
+}
+
 function PayPosterPopup({ onClose }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
@@ -3564,6 +3594,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const [acqState, setAcqState] = useState("closed");
   // Reward Points teaser: holds the just-placed order id; opens after the pop-ups above are done.
   const [rewardsOrderId, setRewardsOrderId] = useState(null);
+  // Rate-delivery-time poster: same order id; shows first, Reward Points pop-up follows when it closes.
+  const [ratePosterOrderId, setRatePosterOrderId] = useState(null);
   // Same-day payment poster pop-up: once a day per device, on the home page, till PAY_POSTER_UNTIL.
   const [payPopup, setPayPopup] = useState(false);
   useEffect(() => {
@@ -3866,7 +3898,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     }
     // After every order. The delay lets the "how did you hear" check start
     // first, so this never flashes up before it.
-    setTimeout(() => setRewardsOrderId(order.id), 600);
+    setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); setRewardsOrderId(order.id); }, 600);
   };
 
   const trackOrder = async () => {
@@ -4156,8 +4188,12 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         )}
 
         {/* Reward Points teaser — after every order, once the other pop-ups are closed.
-            Till PAY_POSTER_UNTIL the same-day payment poster shows here instead. */}
-        {rewardsOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (payPosterOn() ? (
+            Till PAY_POSTER_UNTIL the same-day payment poster shows here instead.
+            The rate-delivery-time poster comes first; this one opens when it is closed. */}
+        {ratePosterOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
+          <RatePosterPopup onClose={() => setRatePosterOrderId(null)} />
+        )}
+        {rewardsOrderId === live.id && ratePosterOrderId !== live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (payPosterOn() ? (
           <PayPosterPopup onClose={() => setRewardsOrderId(null)} />
         ) : (
           <RewardsPopup live={rewardsLive} minOrder={loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0} onClose={() => setRewardsOrderId(null)}
