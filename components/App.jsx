@@ -3,7 +3,7 @@ import { createClient } from "@supabase/supabase-js";
 import { CustomersSection, PreferenceFormPage, CustomerInsightsReport, PreferencePromoCard, PreferenceAutoPrompt, AcquisitionSourcePrompt } from "./CustomerHub";
 import { MyHomely, MyHomelyLogin, useCustomerAccount, cartVariant } from "./MyHomely";
 import { LoyaltyCenter } from "./LoyaltyCenter";
-import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED, payOnline, verifyOnline, RZP_CANCELLED, useRazorpayReconcile, onlineLate } from "./Payments";
+import { usePaymentsInfo, usePaymentOptions, PaymentChoice, defaultPayMethod, payChoices, confirmLabel, payStatusOf, OrderPaymentNote, PaymentsBanner, OwnerPaymentsStrip, OrderCardPayment, OwnerPaymentsCenter, payFlagFor, PayPendingBand, PAY_FLAG_RED, payOnline, verifyOnline, RZP_CANCELLED, useRazorpayReconcile, onlineLate, checkOnline, rzpPendingResumable, rzpPendingClear } from "./Payments";
 
 // ─────────────────────────────────────────────
 // SUPABASE CLIENT
@@ -1355,6 +1355,7 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
   const [payMethod, setPayMethod] = useState(null);
   const [rzpBusy, setRzpBusy] = useState(false); // Razorpay payment screen open
   const [rzpErr, setRzpErr] = useState("");
+  const [rzpChecking, setRzpChecking] = useState(false); // sheet closed: asking the server whether it got paid
   const prof = account?.profile || null;
   const [form, setForm] = useState({
     name: prof?.name || "", phone: account?.phone || "", tower: prof?.tower || "", flat: prof?.flat || "",
@@ -1540,7 +1541,8 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         if (order.payMethod === "upi") {
           // Pay online (Razorpay) first; once paid, place the order and the server marks it paid.
           setRzpErr(""); setRzpBusy(true);
-          payOnline(supabase, { kind: "order", htId: order.id, amount: order.total, name: order.customerName, phone: order.phone, description: "Homely Tiffins order" })
+          payOnline(supabase, { kind: "order", htId: order.id, amount: order.total, name: order.customerName, phone: order.phone, description: "Homely Tiffins order",
+                                order, onChecking: setRzpChecking })
             .then(resp => { setRzpBusy(false); order.payRef = resp.razorpay_payment_id; onConfirm(order, resp); })
             .catch(e => { setRzpBusy(false); if (e.code !== RZP_CANCELLED) setRzpErr(e.message || "Payment didn't go through. Please try again."); });
           return;
@@ -1802,7 +1804,7 @@ function CustomerDetailsModal({ cart, menuItems, cartTotal, cartCount, specialIn
         )}
         {rzpErr && <div role="alert" style={{ marginTop: 14, background: "#FDEAEA", color: "#C0392B", borderRadius: 10, padding: "9px 11px", fontSize: 13, fontWeight: 600, lineHeight: 1.4 }}>{rzpErr}</div>}
         <button className="ht-btn btn-primary btn-full btn-lg" style={{ marginTop: rzpErr ? 10 : wide ? 18 : 24, opacity: payLoading || rzpBusy ? 0.6 : 1 }} disabled={payLoading || rzpBusy} onClick={handleConfirm}>
-          {payLoading ? "Loading…" : rzpBusy ? "Opening payment…" : payOn && finalTotal > 0 ? confirmLabel(payMethod || "upi", finalTotal) : `✓ Confirm Order · ₹${finalTotal}`}
+          {payLoading ? "Loading…" : rzpChecking ? "Checking your payment… please wait" : rzpBusy ? "Opening payment…" : payOn && finalTotal > 0 ? confirmLabel(payMethod || "upi", finalTotal) : `✓ Confirm Order · ₹${finalTotal}`}
         </button>
         <button className="ht-btn btn-ghost btn-full btn-sm" style={{ marginTop: 8 }} onClick={onClose}>
           Cancel
@@ -3831,20 +3833,23 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   // rzp: Razorpay's { razorpay_payment_id, razorpay_order_id, razorpay_signature } when paid online.
   const handleConfirmOrder = async (order, rzp) => {
     setShowModal(false);
-    const res = await onPlaceOrder(order);
-    if (res && res.ok === false) {
-      // Paid online but the order wasn't saved: the server refunds the payment.
-      let refundNote = "";
-      if (rzp) {
-        try {
-          const v = await verifyOnline(supabase, rzp, true);
-          refundNote = v.status === "refunded"
-            ? `\n\nYour payment of ₹${order.total} has been refunded. It reaches your account in 5–7 working days.`
-            : "\n\nYour online payment will be refunded automatically. Questions? Call 8006222000.";
-        } catch {
-          refundNote = "\n\nYour online payment will be refunded automatically within 15 minutes. Questions? Call 8006222000.";
-        }
+    if (rzp) rzpPendingClear(rzp.razorpay_order_id); // this page is handling it now
+    let res = await onPlaceOrder(order);
+    let serverPlaced = null; // verify result when the server placed it after our attempt failed
+    if (res && res.ok === false && rzp) {
+      // Paid online but our attempt failed: the server tries to place it itself, else refunds.
+      try {
+        const v = await verifyOnline(supabase, rzp, true);
+        if (v.status === "paid") { serverPlaced = v; res = { ok: true, order }; }
+        else res = { ...res, refundNote: v.status === "refunded"
+          ? `\n\nYour payment of ₹${order.total} has been refunded. It reaches your account in 5–7 working days.`
+          : "\n\nYour online payment will be refunded automatically. Questions? Call 8006222000." };
+      } catch {
+        res = { ...res, refundNote: "\n\nIf money was taken, your order will be placed automatically in a few minutes, or the money comes back. Please don't pay again. Questions? Call 8006222000." };
       }
+    }
+    if (res && res.ok === false) {
+      const refundNote = res.refundNote || "";
       // Order was not saved — keep the cart so nothing is lost.
       window.alert((
         res.reason === "kitchen_closed" ? "Sorry, the kitchen is closed right now and is not accepting orders. Your order was NOT placed."
@@ -3861,12 +3866,17 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     trackEvent("order_placed", { orderId: order.id, props: { order_id: order.id, total: order.total } }, `order:${order.id}`);
     if (account.signedIn) setTimeout(() => account.refresh(), 1500); // points / vouchers used
     let placed = (res && res.order) || order;
+    rzpPendingClear(); // an order went through: an older unfinished payment must not become a 2nd order
     if (rzp) {
       // The server checks the payment with Razorpay and marks the order paid.
       // If this call is lost, the staff dashboard's 3-minute check does it instead.
       try {
-        const v = await verifyOnline(supabase, rzp);
+        const v = serverPlaced || await verifyOnline(supabase, rzp);
         if (v.status === "paid") placed = { ...placed, payMethod: "upi", payStatus: "paid", payRef: rzp.razorpay_payment_id };
+        else if (v.status === "cash_due") {
+          placed = { ...placed, payMethod: "cash", payStatus: "to_check" };
+          window.alert(`Your order is placed. Your online payment took too long to confirm, so it was refunded (5–7 working days). Please pay ₹${placed.total} cash on delivery.`);
+        }
       } catch (e) { console.warn("[razorpay verify]", e.message); }
     }
     setActiveOrder(placed);
@@ -3900,6 +3910,37 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     // first, so this never flashes up before it.
     setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); setRewardsOrderId(order.id); }, 600);
   };
+  const confirmOrderRef = useRef(handleConfirmOrder);
+  confirmOrderRef.current = handleConfirmOrder;
+
+  // An online payment this device started but never finished (page reloaded while
+  // in the UPI app, sheet closed before UPI confirmed): when the page is open again,
+  // ask the server, and if it got paid, place the order (the server may already
+  // have — placing twice is harmless) and show it.
+  useEffect(() => {
+    let busy = false;
+    const resume = async () => {
+      if (busy || document.hidden) return;
+      const p = rzpPendingResumable();
+      if (!p || !p.order) return;
+      busy = true;
+      try {
+        const c = await checkOnline(supabase, p.rzpOrderId);
+        if (c.status === "paid") {
+          if (rzpPendingResumable()?.rzpOrderId === p.rzpOrderId) {
+            await confirmOrderRef.current({ ...p.order, payRef: c.razorpay_payment_id },
+              { razorpay_order_id: c.razorpay_order_id, razorpay_payment_id: c.razorpay_payment_id, checked: true });
+          }
+        } else if (c.status === "none" || c.status === "refunded") {
+          rzpPendingClear(p.rzpOrderId);
+        }
+      } catch (e) { console.warn("[razorpay resume]", e.message); }
+      busy = false;
+    };
+    const t = setTimeout(resume, 1200);
+    document.addEventListener("visibilitychange", resume);
+    return () => { clearTimeout(t); document.removeEventListener("visibilitychange", resume); };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const trackOrder = async () => {
     const trimmed = lookupPhone.trim();

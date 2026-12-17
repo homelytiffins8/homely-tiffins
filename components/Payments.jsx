@@ -105,24 +105,94 @@ async function rzpApi(supabase, body) {
   if (!res.ok || data.ok === false) throw new Error(data.error || "Payment server error. Please try again.");
   return data;
 }
-// Opens Razorpay; resolves with { razorpay_payment_id, razorpay_order_id, razorpay_signature }
-// once paid, rejects with code RZP_CANCELLED if the customer closes it.
-export async function payOnline(supabase, { kind, htId, amount, name, phone, description }) {
-  const [, o] = await Promise.all([loadRazorpay(), rzpApi(supabase, { action: "create", kind, htId, amount })]);
+// ── A payment the browser hasn't finished yet (18 Dec 2026) ──
+// UPI often confirms a few seconds after the customer is back from the UPI app;
+// customers closed the sheet before that, or the phone reloaded the page, and the
+// order was never placed. The payment is remembered on the device until it's done.
+const PENDING_KEY = "htRzpPending";
+const PENDING_MAX_MS = 45 * 60 * 1000;
+export function rzpPendingGet() {
+  try {
+    const p = JSON.parse(window.localStorage.getItem(PENDING_KEY) || "null");
+    if (p && p.rzpOrderId && Date.now() - p.at < PENDING_MAX_MS) return p;
+    if (p) window.localStorage.removeItem(PENDING_KEY);
+  } catch { /* storage off */ }
+  return null;
+}
+export function rzpPendingClear(rzpOrderId) {
+  try {
+    const p = JSON.parse(window.localStorage.getItem(PENDING_KEY) || "null");
+    if (!rzpOrderId || (p && p.rzpOrderId === rzpOrderId)) window.localStorage.removeItem(PENDING_KEY);
+  } catch { /* storage off */ }
+}
+// …but not one the payment sheet on this page is still busy with.
+let activeRzpOrder = null;
+export function rzpPendingResumable() {
+  const p = rzpPendingGet();
+  return p && p.rzpOrderId !== activeRzpOrder ? p : null;
+}
+function rzpPendingSet(p) {
+  try { window.localStorage.setItem(PENDING_KEY, JSON.stringify({ ...p, at: Date.now() })); } catch { /* storage off */ }
+}
+// Ask the server whether a Razorpay order got paid: { status: paid | pending | refunded | none, … }
+export const checkOnline = (supabase, rzpOrderId) => rzpApi(supabase, { action: "check", rzpOrderId });
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// Opens Razorpay; resolves with { razorpay_payment_id, razorpay_order_id[, razorpay_signature] }
+// once paid, rejects with code RZP_CANCELLED if the customer closes it without paying.
+// order: the full order (kind "order", new orders only) — kept on the server so it
+//   can be placed even if this page is lost, and on this device for when it reloads.
+// onChecking(true/false): the sheet was closed and we're asking the server whether
+//   the payment went through (UPI can take a few seconds).
+export async function payOnline(supabase, { kind, htId, amount, name, phone, description, order, onChecking }) {
+  const [, o] = await Promise.all([loadRazorpay(), rzpApi(supabase, { action: "create", kind, htId, amount, order })]);
+  if (order) rzpPendingSet({ rzpOrderId: o.orderId, order });
+  activeRzpOrder = o.orderId;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (fn, v) => { if (settled) return; settled = true; if (activeRzpOrder === o.orderId) activeRzpOrder = null; fn(v); };
+    const cancelled = () => Object.assign(new Error("Payment cancelled"), { code: RZP_CANCELLED });
+    const afterClose = async () => {
+      // Closed without Razorpay's success callback: did the money go through anyway?
+      if (onChecking) onChecking(true);
+      try {
+        let last = null, errors = 0;
+        for (let i = 0; i < 9; i++) {            // up to ~30 s while UPI is still confirming
+          let c = null;
+          try { c = await checkOnline(supabase, o.orderId); } catch { errors++; }
+          if (c) last = c;
+          if (c && c.status === "paid") return done(resolve, { razorpay_order_id: c.razorpay_order_id, razorpay_payment_id: c.razorpay_payment_id, checked: true });
+          if ((c && c.status !== "pending") || errors >= 3) break;
+          await sleep(3500);
+        }
+        if ((last && last.status === "pending") || (!last && errors)) {
+          // Still unknown: the payment stays remembered on this device, and the server
+          // places the order (or refunds) once Razorpay confirms.
+          return done(reject, Object.assign(new Error(kind === "order"
+            ? "We couldn't confirm your payment yet. If money was taken, your order will be placed automatically within a few minutes, or the money comes back. Please don't pay again. Questions? Call 8006222000."
+            : "We couldn't confirm your payment yet. If money was taken, it shows in your Wallet within a few minutes. Please don't pay again."), { code: "RZP_UNCONFIRMED" }));
+        }
+        rzpPendingClear(o.orderId);
+        done(reject, cancelled());
+      } finally {
+        if (onChecking) onChecking(false);
+      }
+    };
     const rp = new window.Razorpay({
       key: o.keyId, order_id: o.orderId, amount: o.amount, currency: o.currency || "INR",
       name: "Homely Tiffins", description: description || "Homely Tiffins",
       image: `${window.location.origin}/logo.png`,
       prefill: { name: name || "", contact: phone || "" },
       theme: { color: "#E8781A" },
-      handler: (resp) => resolve(resp),
-      modal: { ondismiss: () => reject(Object.assign(new Error("Payment cancelled"), { code: RZP_CANCELLED })) },
+      handler: (resp) => done(resolve, resp),
+      modal: { ondismiss: () => { afterClose(); } },
     });
     rp.open();
   });
 }
-// After paying: the server checks the payment. placeFailed = the order couldn't be placed → refund.
+// After paying: the server checks the payment. placeFailed = the order couldn't be placed
+// (the server then tries to place it itself, else refunds). Status: paid | cash_due |
+// refunded | waiting | mismatch …
 export const verifyOnline = (supabase, resp, placeFailed = false) => rzpApi(supabase, { action: "verify", ...resp, placeFailed });
 export const reconcileOnline = (supabase) => rzpApi(supabase, { action: "reconcile" });
 // Online orders are placed right after paying and marked paid a few seconds
