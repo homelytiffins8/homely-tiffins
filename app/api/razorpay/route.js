@@ -63,6 +63,20 @@ async function rzp(path, { method = "GET", body } = {}) {
   return data;
 }
 
+// Take an "authorized" payment. Razorpay usually auto-captures within seconds, so the
+// payment.authorized webhook often arrives after the money is already taken and the
+// capture call fails ("order is already paid"). Then just read the payment again.
+async function captureIfNeeded(p) {
+  if (p.status !== "authorized") return p;
+  try {
+    return await rzp(`/payments/${p.id}/capture`, { method: "POST", body: { amount: p.amount, currency: p.currency || "INR" } });
+  } catch (e) {
+    const fresh = await rzp(`/payments/${p.id}`);
+    if (fresh.status !== "authorized") return fresh;
+    throw e;
+  }
+}
+
 async function rpc(name, args) {
   const { data, error } = await db().rpc(name, args);
   if (error) throw new Error(`${name}: ${error.message}`);
@@ -167,9 +181,7 @@ async function processPayment(payment, { placeFailed = false, serverPlace = fals
   if (notes.env !== ENV) return { status: "other_env" };
   const kind = notes.kind === "topup" ? "topup" : "order";
   // Card payments can wait "authorized"; take the money only for our own orders.
-  if (payment.status === "authorized") {
-    payment = await rzp(`/payments/${payment.id}/capture`, { method: "POST", body: { amount: payment.amount, currency: payment.currency || "INR" } });
-  }
+  payment = await captureIfNeeded(payment);
   const rupees = payment.amount / 100;
   const htId = notes.htId;
   // Refunded already (e.g. it took too long) but the order showed up anyway → collect cash.
@@ -242,11 +254,11 @@ async function check(body) {
   const order = await rzp(`/orders/${oid}`);
   if ((order.notes || {}).env !== ENV) return fail("Invalid request");
   const list = await rzp(`/orders/${oid}/payments`);
-  const items = list.items || [];
+  let items = list.items || [];
   const done = items.find(p => p.status === "captured" || p.status === "authorized");
-  if (done) {
-    let p = done;
-    if (p.status === "authorized") p = await rzp(`/payments/${p.id}/capture`, { method: "POST", body: { amount: p.amount, currency: p.currency || "INR" } });
+  const p = done ? await captureIfNeeded(done) : null;
+  if (p) items = items.map(x => (x.id === p.id ? p : x));
+  if (p && p.status === "captured") {
     let orderExists = false;
     if ((order.notes || {}).kind === "order") {
       const { data } = await db().from("orders").select("id").eq("id", order.notes.htId).maybeSingle();
