@@ -3118,11 +3118,9 @@ const HomeStyle = () => (
 );
 
 // ─────────────────────────────────────────────
-// HOMELY REWARD POINTS — "coming soon" teaser
-// The owner's own artwork. public/rewards-popup.jpg is the popup shown on
-// the order page after every order; its ✕ and orange button are drawn into
-// the image, so transparent buttons sit over them. public/rewards-banner.jpg
-// is the same art without the ✕, placed on the home page above Homely Gold.
+// HOMELY REWARD POINTS — home-page banner
+// The owner's own artwork. public/rewards-banner.jpg sits on the home page
+// above Homely Gold.
 // ─────────────────────────────────────────────
 const REWARDS_ALT = "Introducing Homely Reward Points for all. Get reward points on every purchase. Coming soon, this month.";
 const REWARDS_RATIO = 720 / 1004;
@@ -3145,33 +3143,6 @@ function RewardsMinOrderLine({ minOrder }) {
       fontSize: "7.6cqw", lineHeight: 1, whiteSpace: "nowrap", letterSpacing: "-0.01em",
     }}>
       on orders {minOrder} and +
-    </div>
-  );
-}
-
-// After-order "earn Homely Points" pop-up. Turned off 18 Dec 2026 at the owner's request
-// (the home-page rewards banner stays). Set back to true to bring the pop-up back.
-const REWARDS_POPUP_ON = false;
-
-function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
-  const hit = { position: "absolute", background: "transparent", border: "none", padding: 0, cursor: "pointer" };
-  return (
-    <div role="dialog" aria-modal="true" aria-label="Homely Reward Points" data-testid="rewards-popup"
-      onClick={e => { if (e.target === e.currentTarget) onClose(); }}
-      style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
-      {/* Width also capped by screen height so the whole card always fits */}
-      <div style={{ position: "relative", containerType: "inline-size", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
-        <img src={live ? "/rewards-popup-signin.jpg" : "/rewards-popup.jpg"} alt={live ? rewardsLiveAlt(minOrder) : REWARDS_ALT} width={720} height={1004}
-          style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
-        {live && <RewardsMinOrderLine minOrder={minOrder} />}
-        <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
-        <button type="button" aria-label={live ? "Sign in and start earning: open My Homely" : "Got it"} onClick={live && onOpen ? onOpen : onClose} style={{ ...hit, left: "5%", right: "5%", top: "87%", height: "8%" }} />
-      </div>
     </div>
   );
 }
@@ -3200,7 +3171,7 @@ function markPayPopupSeen() {
 }
 
 // ─────────────────────────────────────────────
-// RATE-DELIVERY-TIME POSTER — after every order, before the Reward Points pop-up.
+// RATE-DELIVERY-TIME POSTER — after every order.
 // Asks customers to rate the delivery time of their last order, so the owner
 // can see where deliveries lag. public/rate-delivery-popup.jpg (✕ and "Got it" drawn in).
 // Art source: homely web app data\delivery-delay-mockup\poster2.html. Turn off with RATE_POSTER_ON = false.
@@ -3598,9 +3569,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   // "How did you hear about Homely?" sheet (first order only): "checking" | "open" | "closed".
   // The feedback poll waits until it is closed so the two never stack.
   const [acqState, setAcqState] = useState("closed");
-  // Reward Points teaser: holds the just-placed order id; opens after the pop-ups above are done.
-  const [rewardsOrderId, setRewardsOrderId] = useState(null);
-  // Rate-delivery-time poster: same order id; shows first, Reward Points pop-up follows when it closes.
+  // Rate-delivery-time poster: holds the just-placed order id; opens after the pop-ups above are done.
   const [ratePosterOrderId, setRatePosterOrderId] = useState(null);
   // Same-day payment poster pop-up: once a day per device, on the home page, till PAY_POSTER_UNTIL.
   const [payPopup, setPayPopup] = useState(false);
@@ -3912,7 +3881,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     }
     // After every order. The delay lets the "how did you hear" check start
     // first, so this never flashes up before it.
-    setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); if (REWARDS_POPUP_ON) setRewardsOrderId(order.id); }, 600);
+    setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); }, 600);
   };
   const confirmOrderRef = useRef(handleConfirmOrder);
   confirmOrderRef.current = handleConfirmOrder;
@@ -4232,18 +4201,10 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           />
         )}
 
-        {/* Reward Points teaser — after every order, once the other pop-ups are closed.
-            Till PAY_POSTER_UNTIL the same-day payment poster shows here instead.
-            The rate-delivery-time poster comes first; this one opens when it is closed. */}
+        {/* Rate-delivery-time poster — after every order, once the other pop-ups are closed. */}
         {ratePosterOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
           <RatePosterPopup onClose={() => setRatePosterOrderId(null)} />
         )}
-        {rewardsOrderId === live.id && ratePosterOrderId !== live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (payPosterOn() ? (
-          <PayPosterPopup onClose={() => setRewardsOrderId(null)} />
-        ) : (
-          <RewardsPopup live={rewardsLive} minOrder={loyaltyInfo.enabled ? loyaltyInfo.minOrder : 0} onClose={() => setRewardsOrderId(null)}
-            onOpen={() => { setRewardsOrderId(null); setStep("homely"); }} />
-        ))}
       </div>
     );
   }
