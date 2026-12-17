@@ -157,20 +157,20 @@ export async function payOnline(supabase, { kind, htId, amount, name, phone, des
       if (onChecking) onChecking(true);
       try {
         let last = null, errors = 0;
-        for (let i = 0; i < 9; i++) {            // up to ~30 s while UPI is still confirming
+        for (let i = 0; i < 7; i++) {            // up to ~30 s while UPI is still confirming
           let c = null;
           try { c = await checkOnline(supabase, o.orderId); } catch { errors++; }
           if (c) last = c;
           if (c && c.status === "paid") return done(resolve, { razorpay_order_id: c.razorpay_order_id, razorpay_payment_id: c.razorpay_payment_id, checked: true });
           if ((c && c.status !== "pending") || errors >= 3) break;
-          await sleep(3500);
+          await sleep(5000);                      // each check = 2 Razorpay calls; faster hits their rate limit
         }
         if ((last && last.status === "pending") || (!last && errors)) {
           // Still unknown: the payment stays remembered on this device, and the server
           // places the order (or refunds) once Razorpay confirms.
           return done(reject, Object.assign(new Error(kind === "order"
-            ? "We couldn't confirm your payment yet. If money was taken, your order will be placed automatically within a few minutes, or the money comes back. Please don't pay again. Questions? Call 8006222000."
-            : "We couldn't confirm your payment yet. If money was taken, it shows in your Wallet within a few minutes. Please don't pay again."), { code: "RZP_UNCONFIRMED" }));
+            ? "We couldn't confirm your payment yet. If you did pay, please don't pay again: your order will be placed automatically within a few minutes, or the money comes back. If you didn't pay, you can try again or choose cash. Questions? Call 8006222000."
+            : "We couldn't confirm your payment yet. If you did pay, please don't pay again: it shows in your Wallet within a few minutes, or the money comes back."), { code: "RZP_UNCONFIRMED" }));
         }
         rzpPendingClear(o.orderId);
         done(reject, cancelled());
