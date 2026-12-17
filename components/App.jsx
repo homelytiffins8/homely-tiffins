@@ -3149,6 +3149,10 @@ function RewardsMinOrderLine({ minOrder }) {
   );
 }
 
+// After-order "earn Homely Points" pop-up. Turned off 18 Dec 2026 at the owner's request
+// (the home-page rewards banner stays). Set back to true to bring the pop-up back.
+const REWARDS_POPUP_ON = false;
+
 function RewardsPopup({ onClose, live = false, onOpen, minOrder = 0 }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
@@ -3908,7 +3912,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     }
     // After every order. The delay lets the "how did you hear" check start
     // first, so this never flashes up before it.
-    setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); setRewardsOrderId(order.id); }, 600);
+    setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); if (REWARDS_POPUP_ON) setRewardsOrderId(order.id); }, 600);
   };
   const confirmOrderRef = useRef(handleConfirmOrder);
   confirmOrderRef.current = handleConfirmOrder;
