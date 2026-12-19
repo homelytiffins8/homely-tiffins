@@ -2524,43 +2524,195 @@ function PlanChoiceModal({ plan, planConfig, onAdd, onClose, preset = null, qty 
 }
 
 // ─────────────────────────────────────────────
-// COMPLETE YOUR MEAL MODAL (customer) — shown when the customer taps Proceed to Order
-// (Homely Gold / Standard / Mini / Gold Mini) is added to the cart, as a
-// gentle nudge toward Today's Extras. Entirely optional: the extras use
-// the same shared cart +/- steppers as the main menu list, so nothing is
-// forced, and either button below just moves on to checkout.
+// COMPLETE YOUR MEAL MODAL (customer) — shown when the customer taps Proceed to Order,
+// as a gentle nudge toward Today's Extras. It reads what each tiffin in the
+// cart already comes with and only suggests what's missing (e.g. a Mini has
+// no raita or sweet; a Gold that chose raita has no sweet). Entirely
+// optional: the extras use the same shared cart steppers as the main menu,
+// and both "Continue to Checkout" and "No thanks" just move on to checkout.
+// Design: owner's mockup (Dec 2026) — cream card, gingham corner, drawn
+// bowls (generic pictures, no daily photo upload needed).
 // ─────────────────────────────────────────────
-function CompleteYourMealModal({ extraItems, cart, setQty, cartTotal, onCheckout, onClose }) {
+
+// What a plan line in the cart already includes, read from its cart id
+// (id formats come from PlanChoiceModal's handleAdd). Not a plan → null.
+function planLineInfo(id) {
+  if (id.startsWith("goldmini:")) return { label: "Gold Mini", raita: id.endsWith(":raita"), sweet: id.endsWith(":sweet"), daySalad: true };
+  if (id.startsWith("gold:")) return { label: "Gold", raita: id.endsWith(":raita"), sweet: id.endsWith(":sweet"), daySalad: true };
+  if (id.startsWith("plan-standard")) return { label: "Standard", raita: false, sweet: false, daySalad: false };
+  if (id.startsWith("mini:")) return { label: "Mini", raita: false, sweet: false, daySalad: false };
+  return null;
+}
+
+const joinNames = (names) => names.length <= 1 ? (names[0] || "") : `${names.slice(0, -1).join(", ")} & ${names[names.length - 1]}`;
+
+// Which of today's extras to offer for this cart, each with a short reason.
+// An extra that every tiffin already includes is left out (unless the
+// customer already added it, so they can still change the quantity).
+// Also used by "Proceed to Order": no suggestions → straight to checkout.
+function mealSuggestions(extraItems, cart) {
+  const plans = Object.keys(cart).filter(id => cart[id] > 0).map(planLineInfo).filter(Boolean);
+  const labels = (list) => joinNames([...new Set(list.map(p => p.label))]);
+  const out = [];
+  extraItems.forEach(item => {
+    const inCart = (cart[item.id] || 0) > 0;
+    if (!plans.length) { out.push({ ...item, reason: "" }); return; }
+    const lacking = item.key === "salad" ? plans.filter(p => !p.daySalad) : plans.filter(p => !p[item.key]);
+    if (lacking.length) out.push({ ...item, reason: item.key === "salad" ? "Upgrade from your standard salad" : `Not in your ${labels(lacking)}` });
+    else if (inCart) out.push({ ...item, reason: "" });
+  });
+  return out;
+}
+
+// Generic drawn pictures for the three extras (same for every day's dish).
+function ExtraBowlArt({ kind }) {
+  const fill = kind === "salad" ? "#7CB342" : kind === "sweet" ? "#F6C445" : "#FBF8F0";
+  return (
+    <svg width="84" height="64" viewBox="0 0 80 60" aria-hidden="true" style={{ flexShrink: 0 }}>
+      <path d="M4 14l5 4M2 22h6M6 6l4 6" stroke="#E8781A" strokeWidth="2" strokeLinecap="round" />
+      <ellipse cx="40" cy="55" rx="13" ry="3" fill="#B8571A" />
+      <path d="M8 27h64c0 15-14 27-32 27S8 42 8 27Z" fill="#E8832F" />
+      <path d="M15 33c3 8 11 14 21 15" stroke="#F6B26B" strokeWidth="2.5" strokeLinecap="round" fill="none" />
+      <ellipse cx="40" cy="27" rx="31" ry="7" fill="#C9651C" />
+      <ellipse cx="40" cy="26.5" rx="28.5" ry="5.6" fill={fill} />
+      {kind === "raita" && (
+        <>
+          <path d="M22 25c6-3 12 2 18-1s12 2 17 0" stroke="#EDE6D6" strokeWidth="2" fill="none" />
+          <circle cx="30" cy="24" r="1.5" fill="#4C9A2A" /><circle cx="44" cy="27" r="1.3" fill="#4C9A2A" />
+          <circle cx="52" cy="24" r="1.5" fill="#4C9A2A" /><circle cx="37" cy="28" r="1.1" fill="#4C9A2A" />
+          <rect x="34" y="22" width="4" height="3" rx="1" fill="#A5D46A" /><rect x="47" y="25" width="4" height="3" rx="1" fill="#A5D46A" />
+          <path d="M40 21c-2-3 1-5 3-3-1 1-1 2-3 3Z" fill="#3E8E2A" />
+        </>
+      )}
+      {kind === "salad" && (
+        <>
+          <circle cx="24" cy="20" r="7" fill="#6DBE45" /><circle cx="58" cy="19" r="8" fill="#5FAE3A" />
+          <circle cx="30" cy="16" r="6" fill="none" stroke="#C2185B" strokeWidth="2.2" />
+          <circle cx="30" cy="16" r="3.2" fill="none" stroke="#E57BA6" strokeWidth="1.4" />
+          <circle cx="43" cy="14" r="6" fill="none" stroke="#C2185B" strokeWidth="2.2" />
+          <circle cx="50" cy="22" r="6" fill="#8BC34A" /><circle cx="50" cy="22" r="4.2" fill="#E3F1CC" />
+          <circle cx="36" cy="23" r="5.5" fill="#8BC34A" /><circle cx="36" cy="23" r="3.8" fill="#E3F1CC" />
+          <circle cx="60" cy="25" r="3.5" fill="#E53935" /><circle cx="20" cy="26" r="3" fill="#E53935" />
+        </>
+      )}
+      {kind === "sweet" && (
+        <>
+          <path d="M20 26c7-3 13 2 20-1s13 2 19 0" stroke="#F9DA7A" strokeWidth="2.4" fill="none" />
+          <ellipse cx="34" cy="24" rx="3.2" ry="1.6" fill="#C98B4B" transform="rotate(-20 34 24)" />
+          <ellipse cx="45" cy="26" rx="3.2" ry="1.6" fill="#B87A3D" transform="rotate(25 45 26)" />
+          <ellipse cx="40" cy="22" rx="2.6" ry="1.4" fill="#D9A066" />
+          <path d="M40 44c-4-3-6-5-6-7a3 3 0 0 1 6-1 3 3 0 0 1 6 1c0 2-2 4-6 7Z" fill="#FDE2BE" />
+        </>
+      )}
+    </svg>
+  );
+}
+
+function WheatSprig({ style }) {
+  return (
+    <svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true" style={{ position: "absolute", pointerEvents: "none", ...style }}>
+      <path d="M8 40C18 30 26 18 36 4" stroke="#D8B98C" strokeWidth="1.6" fill="none" />
+      {[0, 1, 2, 3].map(i => (
+        <g key={i}>
+          <ellipse cx={14 + i * 6} cy={32 - i * 8} rx="4.5" ry="2" fill="#E6CDA4" transform={`rotate(-50 ${14 + i * 6} ${32 - i * 8})`} />
+          <ellipse cx={19 + i * 6} cy={35 - i * 8} rx="4.5" ry="2" fill="#E6CDA4" transform={`rotate(10 ${19 + i * 6} ${35 - i * 8})`} />
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+const EXTRA_TITLES = { raita: "Raita of the Day", salad: "Salad of the Day", sweet: "Sweet of the Day" };
+const CYM_INK = "#3B2414";
+
+function CompleteYourMealModal({ extraItems, planConfig, cart, setQty, cartTotal, onCheckout, onClose }) {
+  // Heading font (Lobster) is only needed here, so load it the first time the pop-up opens.
+  useEffect(() => {
+    if (document.getElementById("ht-font-lobster")) return;
+    const l = document.createElement("link");
+    l.id = "ht-font-lobster"; l.rel = "stylesheet";
+    l.href = "https://fonts.googleapis.com/css2?family=Lobster&display=swap";
+    document.head.appendChild(l);
+  }, []);
+
+  const suggestions = mealSuggestions(extraItems, cart);
+  const planLabels = [...new Set(Object.keys(cart).filter(id => cart[id] > 0).map(planLineInfo).filter(Boolean).map(p => p.label))];
+  const many = suggestions.length > 1;
+  const stepBtn = { width: 30, height: 30, padding: 0, borderRadius: "50%", fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", lineHeight: 1 };
+
   return (
     <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="modal-sheet" style={{ paddingBottom: 24 }}>
-        <div style={{ textAlign: "center", padding: "8px 0 18px" }}>
-          <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}><VegDishIcon variant="katori" size={44} /></div>
-          <h3 style={{ fontSize: 17, fontWeight: 800, color: C.ink, marginBottom: 6 }}>Complete Your Meal?</h3>
-          <p style={{ fontSize: 13, color: C.inkMid, lineHeight: 1.6 }}>
-            Added to your order! Round it off with today's extras — <span style={{ fontWeight: 700 }}>totally optional.</span>
+      <div className="modal-sheet" style={{ position: "relative", background: "#FFF6EA", padding: "22px 16px 18px", color: CYM_INK, fontFamily: "'Nunito', 'Segoe UI', system-ui, sans-serif" }}>
+        {/* Gingham corner + decorations */}
+        <div aria-hidden="true" style={{ position: "absolute", top: -30, left: -30, width: 90, height: 90, transform: "rotate(45deg)", pointerEvents: "none",
+          background: "repeating-linear-gradient(0deg, rgba(232,120,26,.35) 0 8px, transparent 8px 16px), repeating-linear-gradient(90deg, rgba(232,120,26,.35) 0 8px, transparent 8px 16px), #FCE3C8" }} />
+        <WheatSprig style={{ top: 30, right: 56 }} />
+        <WheatSprig style={{ right: 10, bottom: 10, transform: "scaleX(-1)" }} />
+        <svg width="40" height="36" viewBox="0 0 40 36" aria-hidden="true" style={{ position: "absolute", left: 14, bottom: 12, pointerEvents: "none" }}>
+          <path d="M6 18L20 6l14 12M10 15v17h20V15" stroke="#D8B98C" strokeWidth="1.8" fill="none" strokeLinejoin="round" />
+          <rect x="17" y="23" width="6" height="9" fill="none" stroke="#D8B98C" strokeWidth="1.6" />
+        </svg>
+        <button onClick={onClose} aria-label="Close"
+          style={{ position: "absolute", top: 14, right: 14, width: 32, height: 32, borderRadius: "50%", border: `1.5px solid ${CYM_INK}`, background: C.white, color: CYM_INK, fontSize: 18, lineHeight: 1, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: 0, zIndex: 1 }}>×</button>
+
+        <div style={{ position: "relative", textAlign: "center", marginBottom: 14 }}>
+          <div style={{ display: "flex", justifyContent: "center" }}>
+            <svg width="54" height="44" viewBox="0 0 54 44" aria-hidden="true">
+              <path d="M20 3c-2 3 2 5 0 8M27 1c-2 3 2 5 0 8M34 3c-2 3 2 5 0 8" stroke="#8A5A33" strokeWidth="2" strokeLinecap="round" fill="none" />
+              <path d="M8 15h34c0 13-7 22-17 22S8 28 8 15Z" fill="#F4B860" stroke="#8A5A33" strokeWidth="2" />
+              <path d="M42 19c6 0 7 8 0 9" stroke="#8A5A33" strokeWidth="2" fill="none" />
+              <path d="M25 30c-3-2-5-4-5-6a2.5 2.5 0 0 1 5-1 2.5 2.5 0 0 1 5 1c0 2-2 4-5 6Z" fill="#E8781A" />
+              <path d="M4 40h44" stroke="#8A5A33" strokeWidth="2" strokeLinecap="round" />
+            </svg>
+          </div>
+          <h3 style={{ fontFamily: "'Lobster', 'Playfair Display', Georgia, serif", fontWeight: 400, fontSize: 30, lineHeight: 1.15, color: CYM_INK, margin: "2px 0 6px" }}>Complete Your Meal?</h3>
+          <p style={{ fontSize: 13.5, color: "#4A3524", lineHeight: 1.5, padding: "0 6px" }}>
+            {planLabels.length
+              ? <>Your {joinNames(planLabels)}{planLabels.length > 1 ? " tiffins don't" : " doesn't"} come with {many ? "these" : "this"} — round it off with today's extras, <span style={{ fontWeight: 800 }}>totally optional.</span></>
+              : <>Round off your order with today's extras — <span style={{ fontWeight: 800 }}>totally optional.</span></>}
           </p>
         </div>
 
-        <div style={{ marginBottom: 18 }}>
-          {extraItems.map(item => (
-            <div key={item.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 0", borderBottom: `1px solid ${C.border}` }}>
-              <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere", paddingRight: 10 }}>
-                <div style={{ fontSize: 14, fontWeight: 600, color: C.ink }}>{item.name}</div>
-                <div style={{ fontSize: 13, color: C.saffron, fontWeight: 700 }}>₹{item.price}</div>
+        <div style={{ position: "relative" }}>
+          {suggestions.map(item => {
+            const qty = cart[item.id] || 0;
+            const dish = (planConfig?.[item.key] || "").trim();
+            return (
+              <div key={item.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px 8px 4px", marginBottom: 10, borderRadius: 16, border: `1px solid ${qty ? C.saffronMid : "#F1E3D0"}`, background: qty ? "#FFF1E2" : "#FFFBF5", transition: "all 0.18s" }}>
+                <ExtraBowlArt kind={item.key} />
+                <div style={{ width: 1, alignSelf: "stretch", background: "#EEDCC6", margin: "4px 0" }} />
+                <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
+                  <div style={{ fontWeight: 800, fontSize: 15.5, color: CYM_INK }}>{EXTRA_TITLES[item.key] || item.name}</div>
+                  {dish && <div style={{ fontSize: 13, color: "#6B5643" }}>{dish}</div>}
+                  {item.reason && (
+                    <div style={{ display: "inline-block", fontSize: 10.5, fontWeight: 700, padding: "1px 7px", marginTop: 3, borderRadius: 999, background: "#FEF3C7", color: "#92400E", border: "1px solid #FCD34D" }}>{item.reason}</div>
+                  )}
+                  <div style={{ fontWeight: 800, fontSize: 16.5, color: C.saffron, marginTop: 2 }}>₹{item.price}</div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
+                  <button onClick={() => setQty(item.id, -1)} aria-label={`Remove one ${EXTRA_TITLES[item.key] || item.name}`}
+                    style={{ ...stepBtn, border: `1.5px solid ${CYM_INK}`, background: C.white, color: CYM_INK }}>−</button>
+                  <span style={{ fontSize: 16, fontWeight: 800, minWidth: 14, textAlign: "center", color: CYM_INK }}>{qty}</span>
+                  <button onClick={() => setQty(item.id, 1)} aria-label={`Add one ${EXTRA_TITLES[item.key] || item.name}`}
+                    style={{ ...stepBtn, border: "none", background: C.saffron, color: C.white, fontSize: 20 }}>+</button>
+                </div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-                <button className="ht-btn btn-secondary btn-sm" style={{ width: 32, height: 32, padding: 0, borderRadius: "50%", fontSize: 18 }} onClick={() => setQty(item.id, -1)}>−</button>
-                <span style={{ fontSize: 15, fontWeight: 700, minWidth: 22, textAlign: "center", color: C.ink }}>{cart[item.id] || 0}</span>
-                <button className="ht-btn btn-primary btn-sm" style={{ width: 32, height: 32, padding: 0, borderRadius: "50%", fontSize: 18 }} onClick={() => setQty(item.id, 1)}>+</button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
-        <button className="ht-btn btn-primary btn-full btn-lg" onClick={onCheckout}>
-          Continue to Checkout · ₹{cartTotal}
-        </button>
+        <div style={{ position: "relative", marginTop: 14 }}>
+          <button className="ht-btn btn-primary btn-full btn-lg" onClick={onCheckout} style={{ borderRadius: 999, fontFamily: "inherit", fontWeight: 800, fontSize: 16, gap: 10 }}>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="9" cy="20" r="1.4" /><circle cx="18" cy="20" r="1.4" /><path d="M2 3h3l2.6 12.2a1.5 1.5 0 0 0 1.5 1.2h8.7a1.5 1.5 0 0 0 1.5-1.1L21 8H6" />
+            </svg>
+            Continue to Checkout · ₹{cartTotal}
+            <span aria-hidden="true" style={{ fontSize: 20, lineHeight: 1 }}>→</span>
+          </button>
+          <button onClick={onCheckout} style={{ display: "block", margin: "12px auto 0", background: "none", border: "none", fontFamily: "inherit", fontSize: 13.5, color: CYM_INK, textDecoration: "underline", cursor: "pointer", padding: 4 }}>
+            No thanks, my meal is complete.
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -4232,7 +4384,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     const planPrice = { fontSize: isDesktop ? 19 : 15, fontWeight: 800, color: C.saffron, marginBottom: isDesktop ? 0 : 6 };
     const planTitle = { fontSize: isDesktop ? 17 : 15, fontWeight: 800, color: C.ink };
     const planDesc = { fontSize: isDesktop ? 13 : 12, color: C.inkMid, marginTop: 4, lineHeight: 1.5 };
-    const proceed = () => (extraItems.length > 0 ? setShowExtrasPrompt(true) : setShowModal(true));
+    // Only show the "Complete your meal" nudge if the cart is missing something.
+    const proceed = () => (mealSuggestions(extraItems, cart).length > 0 ? setShowExtrasPrompt(true) : setShowModal(true));
     const qtyBtn = { width: 28, height: 28, padding: 0, borderRadius: "50%", fontSize: 16 };
 
     return (
@@ -4550,6 +4703,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           {showExtrasPrompt && (
             <CompleteYourMealModal
               extraItems={extraItems}
+              planConfig={planConfig}
               cart={cart}
               setQty={setQty}
               cartTotal={cartTotal}
