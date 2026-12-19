@@ -2558,7 +2558,7 @@ function mealSuggestions(extraItems, cart) {
     const inCart = (cart[item.id] || 0) > 0;
     if (!plans.length) { out.push({ ...item, reason: "" }); return; }
     const lacking = item.key === "salad" ? plans.filter(p => !p.daySalad) : plans.filter(p => !p[item.key]);
-    if (lacking.length) out.push({ ...item, reason: item.key === "salad" ? "Upgrade from your standard salad" : `Not in your ${labels(lacking)}` });
+    if (lacking.length) out.push({ ...item, reason: item.key === "salad" ? "Upgrade your salad" : `Not in your ${labels(lacking)}` });
     else if (inCart) out.push({ ...item, reason: "" });
   });
   return out;
@@ -2568,7 +2568,7 @@ function mealSuggestions(extraItems, cart) {
 function ExtraBowlArt({ kind }) {
   const fill = kind === "salad" ? "#7CB342" : kind === "sweet" ? "#F6C445" : "#FBF8F0";
   return (
-    <svg width="84" height="64" viewBox="0 0 80 60" aria-hidden="true" style={{ flexShrink: 0 }}>
+    <svg width="68" height="52" viewBox="0 0 80 60" aria-hidden="true" style={{ flexShrink: 0 }}>
       <path d="M4 14l5 4M2 22h6M6 6l4 6" stroke="#E8781A" strokeWidth="2" strokeLinecap="round" />
       <ellipse cx="40" cy="55" rx="13" ry="3" fill="#B8571A" />
       <path d="M8 27h64c0 15-14 27-32 27S8 42 8 27Z" fill="#E8832F" />
@@ -2638,7 +2638,7 @@ function CompleteYourMealModal({ extraItems, planConfig, cart, setQty, cartTotal
   const suggestions = mealSuggestions(extraItems, cart);
   const planLabels = [...new Set(Object.keys(cart).filter(id => cart[id] > 0).map(planLineInfo).filter(Boolean).map(p => p.label))];
   const many = suggestions.length > 1;
-  const stepBtn = { width: 30, height: 30, padding: 0, borderRadius: "50%", fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", lineHeight: 1 };
+  const stepBtn = { width: 28, height: 28, padding: 0, borderRadius: "50%", fontSize: 18, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", lineHeight: 1 };
 
   return (
     <div className="modal-backdrop ht-center" onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
@@ -2678,7 +2678,7 @@ function CompleteYourMealModal({ extraItems, planConfig, cart, setQty, cartTotal
             const qty = cart[item.id] || 0;
             const dish = (planConfig?.[item.key] || "").trim();
             return (
-              <div key={item.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 12px 8px 4px", marginBottom: 10, borderRadius: 16, border: `1px solid ${qty ? C.saffronMid : "#F1E3D0"}`, background: qty ? "#FFF1E2" : "#FFFBF5", transition: "all 0.18s" }}>
+              <div key={item.id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "8px 10px 8px 2px", marginBottom: 10, borderRadius: 16, border: `1px solid ${qty ? C.saffronMid : "#F1E3D0"}`, background: qty ? "#FFF1E2" : "#FFFBF5", transition: "all 0.18s" }}>
                 <ExtraBowlArt kind={item.key} />
                 <div style={{ width: 1, alignSelf: "stretch", background: "#EEDCC6", margin: "4px 0" }} />
                 <div style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>
@@ -2689,7 +2689,7 @@ function CompleteYourMealModal({ extraItems, planConfig, cart, setQty, cartTotal
                   )}
                   <div style={{ fontWeight: 800, fontSize: 16.5, color: C.saffron, marginTop: 2 }}>₹{item.price}</div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 9, flexShrink: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 7, flexShrink: 0 }}>
                   <button onClick={() => setQty(item.id, -1)} aria-label={`Remove one ${EXTRA_TITLES[item.key] || item.name}`}
                     style={{ ...stepBtn, border: `1.5px solid ${CYM_INK}`, background: C.white, color: CYM_INK }}>−</button>
                   <span style={{ fontSize: 16, fontWeight: 800, minWidth: 14, textAlign: "center", color: CYM_INK }}>{qty}</span>
