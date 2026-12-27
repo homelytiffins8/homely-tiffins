@@ -3354,25 +3354,16 @@ function RatePosterPopup({ onClose }) {
 
 // ─────────────────────────────────────────────
 // NEW YEAR PRICE POSTER — +₹10 on Mini / Standard / Gold Mini from 1 Jan 2027, Gold unchanged.
-// public/price-update-popup.jpg (✕ and "Got it" drawn in). Shows after every order (in place
-// of the rate-delivery poster) and once a day per device on the home page, till
-// PRICE_POSTER_UNTIL (IST); then both stop on their own.
-// Art source: homely web app data\price-update-mockup\poster.html.
+// After every order: public/price-update-popup.jpg (✕ and "Got it" drawn in), in place of the
+// rate-delivery poster, till PRICE_POSTER_UNTIL (IST); then it stops on its own.
+// Home page: public/price-update-banner.jpg (same art, no ✕ / button) sits above Reward Points
+// with no end date; owner asked for it to stay (27 Dec 2026). Remove with PRICE_BANNER_ON = false.
+// Art source: homely web app data\price-update-mockup\poster.html and banner.html.
 // ─────────────────────────────────────────────
 const PRICE_POSTER_UNTIL = "2027-01-10";
+const PRICE_BANNER_ON = true;
 const PRICE_POSTER_ALT = "New Year update: faster deliveries from 1st January. To get your tiffin to you quicker, and with rising ingredient costs, our tiffin prices go up by just ₹10. New delivery partner on our team: lunch and dinner, hot tiffins at your door sooner. New prices from 1 January 2027: Homely Mini ₹90 (was ₹80), Homely Standard ₹130 (was ₹120), Gold Mini ₹159 (was ₹149), Homely Gold ₹199, no change. Same ghar ka khana, same quality. Thank you, Homely family.";
-const PRICE_POSTER_SEEN_KEY = "htPricePosterSeen"; // IST date the home pop-up was last shown on this device
 const pricePosterOn = () => todayStr() <= PRICE_POSTER_UNTIL;
-function pricePopupDue() {
-  if (!pricePosterOn()) return false;
-  try {
-    if (localStorage.getItem("ht_owner_device") === "1") return false; // not on the kitchen/owner laptop
-    return localStorage.getItem(PRICE_POSTER_SEEN_KEY) !== todayStr();
-  } catch { return false; }
-}
-function markPricePopupSeen() {
-  try { localStorage.setItem(PRICE_POSTER_SEEN_KEY, todayStr()); } catch { /* storage blocked */ }
-}
 function PricePosterPopup({ onClose }) {
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") onClose(); };
@@ -3767,13 +3758,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const [ratePosterOrderId, setRatePosterOrderId] = useState(null);
   // Same-day payment poster pop-up: once a day per device, on the home page, till PAY_POSTER_UNTIL.
   const [payPopup, setPayPopup] = useState(false);
-  // New Year price poster pop-up: once a day per device, on the home page, till PRICE_POSTER_UNTIL.
-  const [pricePopup, setPricePopup] = useState(false);
   useEffect(() => {
-    const t = setTimeout(() => {
-      if (payPopupDue()) { markPayPopupSeen(); setPayPopup(true); }
-      else if (pricePopupDue()) { markPricePopupSeen(); setPricePopup(true); }
-    }, 900);
+    const t = setTimeout(() => { if (payPopupDue()) { markPayPopupSeen(); setPayPopup(true); } }, 900);
     return () => clearTimeout(t);
   }, []);
   // Reward Points artwork: launch version while loyalty is on, "coming soon" otherwise.
@@ -5318,6 +5304,14 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         </div>
       )}
 
+      {/* New Year price update banner, above Reward Points (no end date; PRICE_BANNER_ON) */}
+      {PRICE_BANNER_ON && (
+        <div style={isDesktop ? { maxWidth: 480, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+          <img src="/price-update-banner.jpg" alt={PRICE_POSTER_ALT} width={720} height={932} loading="lazy" data-testid="price-banner"
+            style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.6%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }} />
+        </div>
+      )}
+
       {/* Same-day payments announcement (until start date + 2 weeks; the poster above replaces it while it shows) */}
       {!payPosterOn() && payInfo && payInfo.enabled && todayStr() <= (payInfo.bannerUntil || "") && (
         <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
@@ -5679,9 +5673,6 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
       {payPopup && !showInvalidPhone && !showContact && !showRatingModal && (
         <PayPosterPopup onClose={() => setPayPopup(false)} />
-      )}
-      {pricePopup && !showInvalidPhone && !showContact && !showRatingModal && (
-        <PricePosterPopup onClose={() => setPricePopup(false)} />
       )}
       {showInvalidPhone && <InvalidPhoneModal onClose={() => setShowInvalidPhone(false)} />}
       {showContact &&<ContactUsModal contactInfo={contactInfo} onSubmitMessage={onSubmitContactMessage} onClose={() => setShowContact(false)} />}
