@@ -5304,18 +5304,18 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
         </div>
       )}
 
-      {/* New Year price update banner, above Reward Points (no end date; PRICE_BANNER_ON) */}
-      {PRICE_BANNER_ON && (
-        <div style={isDesktop ? { maxWidth: 480, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
-          <img src="/price-update-banner.jpg" alt={PRICE_POSTER_ALT} width={720} height={932} loading="lazy" data-testid="price-banner"
-            style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.6%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }} />
-        </div>
-      )}
-
       {/* Same-day payments announcement (until start date + 2 weeks; the poster above replaces it while it shows) */}
       {!payPosterOn() && payInfo && payInfo.enabled && todayStr() <= (payInfo.bannerUntil || "") && (
         <div style={isDesktop ? { maxWidth: secW, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
           <PaymentsBanner info={payInfo} todayYmd={todayStr()} onWallet={() => openWallet(false)} wide={isDesktop} />
+        </div>
+      )}
+
+      {/* New Year price update banner: below the payments announcement, above Reward Points (no end date; PRICE_BANNER_ON) */}
+      {PRICE_BANNER_ON && (
+        <div style={isDesktop ? { maxWidth: 480, margin: "32px auto 0", padding: "0 14px" } : { maxWidth: 420, margin: "20px auto 0", padding: "0 14px" }}>
+          <img src="/price-update-banner.jpg" alt={PRICE_POSTER_ALT} width={720} height={932} loading="lazy" data-testid="price-banner"
+            style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.6%", boxShadow: "0 6px 20px rgba(59,42,26,0.25)" }} />
         </div>
       )}
 
