@@ -3328,7 +3328,7 @@ function markPayPopupSeen() {
 // can see where deliveries lag. public/rate-delivery-popup.jpg (✕ and "Got it" drawn in).
 // Art source: homely web app data\delivery-delay-mockup\poster2.html. Turn off with RATE_POSTER_ON = false.
 // ─────────────────────────────────────────────
-const RATE_POSTER_ON = true;
+const RATE_POSTER_ON = false; // off 27 Dec 2026: the New Year price poster (below) took its place after orders
 const RATE_POSTER_ALT = "One small request: rate your last delivery time. Every rating shows us exactly where we're lagging, so we can fix it faster for you. It takes 5 seconds. How to rate: 1. After delivery, open homelytiffins.com and tap Order Now button. 2. You'll see “How was your last meal?”. 3. Tap the Delivery Time stars and submit. Thank you for helping us serve you better.";
 
 function RatePosterPopup({ onClose }) {
@@ -3344,6 +3344,48 @@ function RatePosterPopup({ onClose }) {
       style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
       <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
         <img src="/rate-delivery-popup.jpg" alt={RATE_POSTER_ALT} width={720} height={1004}
+          style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
+        <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
+        <button type="button" aria-label="Got it" onClick={onClose} style={{ ...hit, left: "5%", right: "5%", top: "89.5%", height: "6.5%" }} />
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// NEW YEAR PRICE POSTER — +₹10 on Mini / Standard / Gold Mini from 1 Jan 2027, Gold unchanged.
+// public/price-update-popup.jpg (✕ and "Got it" drawn in). Shows after every order (in place
+// of the rate-delivery poster) and once a day per device on the home page, till
+// PRICE_POSTER_UNTIL (IST); then both stop on their own.
+// Art source: homely web app data\price-update-mockup\poster.html.
+// ─────────────────────────────────────────────
+const PRICE_POSTER_UNTIL = "2027-01-10";
+const PRICE_POSTER_ALT = "New Year update: faster deliveries from 1st January. To get your tiffin to you quicker, and with rising ingredient costs, our tiffin prices go up by just ₹10. New delivery partner on our team: lunch and dinner, hot tiffins at your door sooner. New prices from 1 January 2027: Homely Mini ₹90 (was ₹80), Homely Standard ₹130 (was ₹120), Gold Mini ₹159 (was ₹149), Homely Gold ₹199, no change. Same ghar ka khana, same quality. Thank you, Homely family.";
+const PRICE_POSTER_SEEN_KEY = "htPricePosterSeen"; // IST date the home pop-up was last shown on this device
+const pricePosterOn = () => todayStr() <= PRICE_POSTER_UNTIL;
+function pricePopupDue() {
+  if (!pricePosterOn()) return false;
+  try {
+    if (localStorage.getItem("ht_owner_device") === "1") return false; // not on the kitchen/owner laptop
+    return localStorage.getItem(PRICE_POSTER_SEEN_KEY) !== todayStr();
+  } catch { return false; }
+}
+function markPricePopupSeen() {
+  try { localStorage.setItem(PRICE_POSTER_SEEN_KEY, todayStr()); } catch { /* storage blocked */ }
+}
+function PricePosterPopup({ onClose }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  const hit = { position: "absolute", background: "transparent", border: "none", padding: 0, cursor: "pointer" };
+  return (
+    <div role="dialog" aria-modal="true" aria-label="New Year price update" data-testid="price-poster-popup"
+      onClick={e => { if (e.target === e.currentTarget) onClose(); }}
+      style={{ position: "fixed", inset: 0, zIndex: 600, background: "rgba(26,18,8,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, animation: "fadeIn 0.2s ease" }}>
+      <div style={{ position: "relative", width: `min(92vw, 380px, calc((100vh - 32px) * ${REWARDS_RATIO.toFixed(3)}))`, animation: "slideIn 0.25s ease" }}>
+        <img src="/price-update-popup.jpg" alt={PRICE_POSTER_ALT} width={720} height={1004}
           style={{ display: "block", width: "100%", height: "auto", borderRadius: "3.4% / 2.45%", boxShadow: "0 18px 40px rgba(0,0,0,0.35)" }} />
         <button type="button" aria-label="Close" onClick={onClose} style={{ ...hit, right: 0, top: 0, width: "16%", height: "9%" }} />
         <button type="button" aria-label="Got it" onClick={onClose} style={{ ...hit, left: "5%", right: "5%", top: "89.5%", height: "6.5%" }} />
@@ -3725,8 +3767,13 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   const [ratePosterOrderId, setRatePosterOrderId] = useState(null);
   // Same-day payment poster pop-up: once a day per device, on the home page, till PAY_POSTER_UNTIL.
   const [payPopup, setPayPopup] = useState(false);
+  // New Year price poster pop-up: once a day per device, on the home page, till PRICE_POSTER_UNTIL.
+  const [pricePopup, setPricePopup] = useState(false);
   useEffect(() => {
-    const t = setTimeout(() => { if (payPopupDue()) { markPayPopupSeen(); setPayPopup(true); } }, 900);
+    const t = setTimeout(() => {
+      if (payPopupDue()) { markPayPopupSeen(); setPayPopup(true); }
+      else if (pricePopupDue()) { markPricePopupSeen(); setPricePopup(true); }
+    }, 900);
     return () => clearTimeout(t);
   }, []);
   // Reward Points artwork: launch version while loyalty is on, "coming soon" otherwise.
@@ -4033,7 +4080,7 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
     }
     // After every order. The delay lets the "how did you hear" check start
     // first, so this never flashes up before it.
-    setTimeout(() => { if (RATE_POSTER_ON) setRatePosterOrderId(order.id); }, 600);
+    setTimeout(() => { if (RATE_POSTER_ON || pricePosterOn()) setRatePosterOrderId(order.id); }, 600);
   };
   const confirmOrderRef = useRef(handleConfirmOrder);
   confirmOrderRef.current = handleConfirmOrder;
@@ -4355,7 +4402,9 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
         {/* Rate-delivery-time poster — after every order, once the other pop-ups are closed. */}
         {ratePosterOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
-          <RatePosterPopup onClose={() => setRatePosterOrderId(null)} />
+          pricePosterOn()
+            ? <PricePosterPopup onClose={() => setRatePosterOrderId(null)} />
+            : <RatePosterPopup onClose={() => setRatePosterOrderId(null)} />
         )}
       </div>
     );
@@ -5630,6 +5679,9 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
       {payPopup && !showInvalidPhone && !showContact && !showRatingModal && (
         <PayPosterPopup onClose={() => setPayPopup(false)} />
+      )}
+      {pricePopup && !showInvalidPhone && !showContact && !showRatingModal && (
+        <PricePosterPopup onClose={() => setPricePopup(false)} />
       )}
       {showInvalidPhone && <InvalidPhoneModal onClose={() => setShowInvalidPhone(false)} />}
       {showContact &&<ContactUsModal contactInfo={contactInfo} onSubmitMessage={onSubmitContactMessage} onClose={() => setShowContact(false)} />}
