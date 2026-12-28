@@ -124,7 +124,7 @@ begin
   ), hits as (
     select distinct on (x.customer_id) x.customer_id, dc.canonical_name nm, x.b
     from (
-      select pd.customer_id, pd.dish_id, 'confirmed' b, 1 o, 0 cnt from pd where pd.field in ('fav_dishes','fav_sides')
+      select pd.customer_id, pd.dish_id, 'confirmed' b, case pd.field when 'fav_dishes' then 1 else 3 end o, 0 cnt from pd where pd.field in ('fav_dishes','fav_sides')
       union all
       select s.customer_id, s.dish_id, 'most_delivered', 2, s.delivered_orders::int from public.customer_dish_stats s
       where s.win = 'lifetime' and s.role_group = 'main' and s.delivered_orders >= 2
