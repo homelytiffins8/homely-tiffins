@@ -392,7 +392,7 @@ function CustomerProfile({ supabase, id, onBack, onOpen, onDeleted }) {
     catch (e) { setError(e); }
   }, [supabase, id]);
   useEffect(() => { setP(null); load(); }, [load]);
-  useEffect(() => { callRpc(supabase, "staff_dish_catalog").then(setCatalog).catch(() => {}); }, [supabase]);
+  useEffect(() => { callRpc(supabase, "staff_dish_catalog").then(r => setCatalog((r || []).filter(d => !d.deleted))).catch(() => {}); }, [supabase]);
   const say = (m) => { setToast(m); setTimeout(() => setToast(null), 3500); };
 
   if (error) return <><button className="ht-btn btn-secondary btn-sm" onClick={onBack}>← Back</button><div style={{ height: 10 }} /><ErrorBox error={error} onRetry={load} /></>;
@@ -1049,10 +1049,12 @@ function Duplicates({ supabase, onOpen, onChanged }) {
 // ── dish catalogue ──
 function DishCatalog({ supabase, onChanged }) {
   const C = useC();
-  const [rows, setRows] = useState(null); const [err, setErr] = useState(null); const [busy, setBusy] = useState(false); const [mergeFrom, setMergeFrom] = useState(null); const [mergeInto, setMergeInto] = useState("");
+  const [all, setRows] = useState(null); const [err, setErr] = useState(null); const [busy, setBusy] = useState(false); const [mergeFrom, setMergeFrom] = useState(null); const [mergeInto, setMergeInto] = useState("");
+  const [delDish, setDelDish] = useState(null); const [showDeleted, setShowDeleted] = useState(false);
+  const rows = all ? all.filter(d => !d.deleted) : null; const deleted = all ? all.filter(d => d.deleted) : [];
   const load = useCallback(async () => { try { setRows(await callRpc(supabase, "staff_dish_catalog")); } catch (e) { setErr(e); } }, [supabase]);
   useEffect(() => { load(); }, [load]);
-  const run = async (fn, args) => { setBusy(true); setErr(null); try { await callRpc(supabase, fn, args); await load(); onChanged(); } catch (e) { setErr(e); } setBusy(false); };
+  const run = async (fn, args) => { setBusy(true); setErr(null); let ok = false; try { await callRpc(supabase, fn, args); ok = true; await load(); onChanged(); } catch (e) { setErr(e); } setBusy(false); return ok; };
   if (!rows) return err ? <ErrorBox error={err} onRetry={load} /> : <Busy />;
   return (
     <>
@@ -1066,6 +1068,7 @@ function DishCatalog({ supabase, onChanged }) {
               {Object.entries(CATEGORY_LABEL).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
             </select>
             <button className="ht-btn btn-secondary btn-sm" disabled={busy} onClick={() => { setMergeFrom(d); setMergeInto(""); }}>Merge…</button>
+            <button className="ht-btn btn-secondary btn-sm" disabled={busy} style={{ color: "#b42318" }} onClick={() => setDelDish(d)}>Delete</button>
           </div>
           <div style={{ fontSize: 11.5, color: C.inkLight, marginTop: 4 }}>{d.orders} order(s) · seen as: {(d.aliases || []).join(" / ") || "—"}</div>
         </Card>
@@ -1079,6 +1082,31 @@ function DishCatalog({ supabase, onChanged }) {
           <p style={{ fontSize: 12, color: C.inkMid, margin: "10px 0" }}>All past and future orders using “{mergeFrom.name}” will count as the chosen dish. The analysis for everyone is re-run in the background within about a minute.</p>
           <button className="ht-btn btn-primary btn-full" disabled={!mergeInto || busy} onClick={async () => { await run("staff_merge_dishes", { p_from: mergeFrom.id, p_into: mergeInto }); setMergeFrom(null); }}>Merge dishes</button>
         </Sheet>
+      )}
+      {delDish && (
+        <Sheet title={`Delete “${delDish.name}”?`} onClose={() => setDelDish(null)}>
+          <p style={{ fontSize: 13, color: C.inkMid, margin: "0 0 10px", lineHeight: 1.5 }}>
+            “{delDish.name}” will be removed from the dish list and from all customer analysis (favourite dishes, reports, menu history).
+            {delDish.orders > 0 ? <> Its <strong>{delDish.orders} past order(s)</strong> keep their original label but will no longer count towards any dish.</> : " It has no past orders."}
+            {" "}If the same name appears on a future menu or order, it is ignored. If this is just another spelling of a real dish, use <strong>Merge…</strong> instead.
+          </p>
+          <p style={{ fontSize: 12, color: C.inkLight, margin: "0 0 12px" }}>You can bring it back later from “Deleted dishes” at the bottom of this list.</p>
+          <button className="ht-btn btn-danger btn-full" disabled={busy} onClick={async () => { if (await run("staff_delete_dish", { p_id: delDish.id })) setDelDish(null); }}>{busy ? "Deleting…" : "Delete dish"}</button>
+        </Sheet>
+      )}
+      {deleted.length > 0 && (
+        <Card style={{ padding: 12 }}>
+          <button className="ht-btn btn-secondary btn-sm" onClick={() => setShowDeleted(s => !s)}>{showDeleted ? "▾" : "▸"} Deleted dishes ({deleted.length})</button>
+          {showDeleted && deleted.map(d => (
+            <div key={d.id} style={{ display: "flex", gap: 8, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", padding: "10px 0", borderTop: `1px solid ${C.border}`, marginTop: 10 }}>
+              <div>
+                <div style={{ fontSize: 14, color: C.inkMid, textDecoration: "line-through" }}>{d.name} <span style={{ fontSize: 11.5 }}>({CATEGORY_LABEL[d.category]})</span></div>
+                <div style={{ fontSize: 11.5, color: C.inkLight }}>{d.orders} order(s) · deleted {fmtTs(d.deleted_at)}{d.deleted_by && d.deleted_by !== "staff" ? ` by ${d.deleted_by}` : ""}</div>
+              </div>
+              <button className="ht-btn btn-secondary btn-sm" disabled={busy} onClick={() => run("staff_restore_dish", { p_id: d.id })}>↺ Restore</button>
+            </div>
+          ))}
+        </Card>
       )}
     </>
   );
