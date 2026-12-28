@@ -250,7 +250,7 @@ export function CustomersSection({ supabase, C = DEFAULT_C, openCustomerId, onOp
     setRefreshing(true); setRefreshMsg(null);
     try {
       const r = await callRpc(supabase, "staff_refresh_analysis", {});
-      setRefreshMsg(r.ok ? `Refreshed ${r.customers_refreshed} customers with no errors.` : `Refreshed ${r.customers_refreshed} customers; ${r.errors} had errors (see below).`);
+      setRefreshMsg(r.queued ? "Refresh started in the background — it finishes within about a minute. Reload this tab after that to see the new numbers." : r.ok ? `Refreshed ${r.customers_refreshed} customers with no errors.` : `Refreshed ${r.customers_refreshed} customers; ${r.errors} had errors (see below).`);
       await load();
     } catch (e) { setRefreshMsg("Refresh failed: " + errMsg(e)); }
     setRefreshing(false);
@@ -1076,7 +1076,7 @@ function DishCatalog({ supabase, onChanged }) {
             <option value="">Choose the dish to keep</option>
             {rows.filter(r => r.id !== mergeFrom.id).map(r => <option key={r.id} value={r.id}>{r.name} ({CATEGORY_LABEL[r.category]})</option>)}
           </select>
-          <p style={{ fontSize: 12, color: C.inkMid, margin: "10px 0" }}>All past and future orders using “{mergeFrom.name}” will count as the chosen dish. This re-runs the analysis for everyone.</p>
+          <p style={{ fontSize: 12, color: C.inkMid, margin: "10px 0" }}>All past and future orders using “{mergeFrom.name}” will count as the chosen dish. The analysis for everyone is re-run in the background within about a minute.</p>
           <button className="ht-btn btn-primary btn-full" disabled={!mergeInto || busy} onClick={async () => { await run("staff_merge_dishes", { p_from: mergeFrom.id, p_into: mergeInto }); setMergeFrom(null); }}>Merge dishes</button>
         </Sheet>
       )}
