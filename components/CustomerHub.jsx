@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, createContext, useContext } from "react";
+import { RemindersOwnerCard } from "./Reminders";
 
 // ─────────────────────────────────────────────────────────────
 // CUSTOMER HUB
@@ -296,6 +297,7 @@ export function CustomersSection({ supabase, C = DEFAULT_C, openCustomerId, onOp
             {loading && !data && <Busy />}
             {delNote && (sub === "list" || sub === "reactivation") && <Note>{delNote} <button className="ht-btn btn-ghost btn-sm" style={{ padding: "0 6px" }} onClick={() => setDelNote(null)}>✕</button></Note>}
             {data && sub === "list" && <CustomerList supabase={supabase} data={data} onOpen={setSelected} onDeleted={(text, changed) => { setDelNote(text); if (changed) load(); }} />}
+            {sub === "reactivation" && <RemindersOwnerCard supabase={supabase} C={C} />}
             {data && sub === "reactivation" && <Reactivation supabase={supabase} data={data} onOpen={setSelected} onChanged={load} onDeleted={(text, changed) => { setDelNote(text); if (changed) load(); }} />}
             {sub === "duplicates" && <Duplicates supabase={supabase} onOpen={setSelected} onChanged={load} />}
             {sub === "dishes" && <DishCatalog supabase={supabase} onChanged={load} />}
