@@ -42,7 +42,8 @@ language sql stable security definer set search_path = '' as $$
                || coalesce((select value from public.cx_config where key = 'reminders'), '{}'::jsonb) v) s
 $$;
 
--- today's menu only; dinner = published today at or after dinnerHour
+-- today's menu only (the latest one published for today). "dinner" = published at or after
+-- dinnerHour; it only changes the hint on screen, dishes are matched against any menu of today
 create or replace function cx.reminder_menu() returns jsonb
 language plpgsql stable security definer set search_path = '' as $$
 declare p record; v_dinner boolean; v_ids jsonb; v_main text;
@@ -76,7 +77,7 @@ begin
     return hi || ', aaj ' || p_dish || E' bana hai, jo aap aksar mangwate hain 😋\nGaram garam ' || t || ' tak pahuncha denge.' || foot;
   end if;
   return hi || E', aapko yaad kar rahe hain! 🥹\n'
-    || case when p_main is null then 'Aaj ka menu ready hai.' else 'Aaj dinner mein ' || p_main || ' bana hai.' end || foot;
+    || case when p_main is null then 'Aaj ka menu ready hai.' else 'Aaj ' || p_main || ' bana hai.' end || foot;
 end $$;
 
 -- every customer 7+ days quiet, with the reason they are held back today (null = can be messaged)
@@ -87,7 +88,7 @@ language plpgsql stable security definer set search_path = '' as $$
 #variable_conflict use_column
 declare v_today date := cx.today_ist(); c jsonb := cx.reminder_cfg(); m jsonb := cx.reminder_menu(); v_ids uuid[];
 begin
-  v_ids := case when (m->>'dinner')::boolean then array(select jsonb_array_elements_text(m->'ids')::uuid) else '{}'::uuid[] end;
+  v_ids := array(select jsonb_array_elements_text(m->'ids')::uuid);
   return query
   with ident as materialized (
     select i.id, case when i.merged_into is null then i.id else cx.root_of(i.id) end root, i.phone_norm from public.customer_identities i
@@ -149,7 +150,7 @@ begin
     left join compl on compl.root = b.id
   )
   select r.id, r.display_name, r.tower, r.phone_norm, r.ds, r.n, r.nm, coalesce(r.basis,'general'),
-    cx.reminder_message(r.display_name, r.tower, r.nm, coalesce(r.basis,'general'), case when (m->>'dinner')::boolean then m->>'main' end),
+    cx.reminder_message(r.display_name, r.tower, r.nm, coalesce(r.basis,'general'), m->>'main'),
     r.sk,
     row_number() over (partition by r.sk is null order by case r.basis when 'confirmed' then 1 when 'most_delivered' then 2 else 3 end,
       (r.n >= 4) desc, (r.ds <= 30) desc, r.net_spend desc nulls last, r.id)
@@ -201,6 +202,9 @@ begin
       if r.status = 'opened' and r.sender = p_sender then return jsonb_build_object('ok', true, 'message', r.message); end if;
       return jsonb_build_object('ok', false, 'reason', 'done_today');
     end if;
+    -- Claude may only message people the owner approved today; an approval ends at midnight IST
+    if p_sender = 'claude' and not exists (select 1 from public.cx_config k where k.key = 'reminders_approved'
+         and k.value->>'date' = v_today::text and k.value->'ids' ? v_root::text) then return jsonb_build_object('ok', false, 'reason', 'not_approved'); end if;
     if c->>'today_mode' <> 'both' and c->>'today_mode' <> p_sender then return jsonb_build_object('ok', false, 'reason', 'other_sender'); end if;
     if not (cx.reminder_menu()->>'published')::boolean then return jsonb_build_object('ok', false, 'reason', 'no_menu'); end if;
     if (select count(*) from public.reminder_log where send_date = v_today and status in ('opened','sent')) >= (c->>'limit')::int then
@@ -245,6 +249,18 @@ begin
   return jsonb_build_object('ok', true);
 end $$;
 
+-- the owner said yes to these names for Claude, today only. Names no longer on Claude's list are dropped.
+create or replace function cx.reminder_approve(p_ids uuid[]) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare v_ids jsonb;
+begin
+  select coalesce(jsonb_agg(x->>'id'), '[]') into v_ids from jsonb_array_elements(cx.reminder_state()->'items') x
+  where x->>'sender' = 'claude' and (x->>'id')::uuid = any(p_ids);
+  insert into public.cx_config(key, value) values ('reminders_approved', jsonb_build_object('date', cx.today_ist(), 'ids', v_ids, 'at', now()))
+  on conflict (key) do update set value = excluded.value;
+  return jsonb_build_object('approved', jsonb_array_length(v_ids), 'asked', coalesce(array_length(p_ids, 1), 0));
+end $$;
+
 -- last 30 days: messages sent and who ordered within 48 hours (not proof that the message caused it)
 create or replace function cx.reminder_results() returns jsonb
 language sql stable security definer set search_path = '' as $$
@@ -280,6 +296,6 @@ begin
 end $$;
 
 revoke all on function cx.reminder_cfg(), cx.reminder_menu(), cx.reminder_message(text,text,text,text,text), cx.reminder_pool(), cx.reminder_state(),
-  cx.reminder_act(uuid,text,text,text), cx.reminder_results() from public, anon, authenticated;
+  cx.reminder_act(uuid,text,text,text), cx.reminder_results(), cx.reminder_approve(uuid[]) from public, anon, authenticated;
 revoke all on function public.staff_reminders_today(), public.staff_reminder_act(uuid,text), public.staff_reminder_results(), public.staff_reminder_mode(text,boolean) from public, anon;
 grant execute on function public.staff_reminders_today(), public.staff_reminder_act(uuid,text), public.staff_reminder_results(), public.staff_reminder_mode(text,boolean) to authenticated;

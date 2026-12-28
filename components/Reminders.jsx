@@ -61,8 +61,8 @@ function Box({ C, tone, children }) {
 }
 function MenuLine({ s }) {
   if (!s.menu.published) return "Today's menu is not published yet.";
-  if (!s.menu.dinner) return "Dinner menu is not published yet.";
-  return `Dinner menu published${s.menu.main ? ` · ${s.menu.main}` : ""}`;
+  const at = new Date(s.menu.published_at).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" });
+  return `Menu published at ${at}${s.menu.main ? ` · ${s.menu.main}` : ""}`;
 }
 
 // ── home phone: one customer at a time ──
@@ -127,13 +127,13 @@ export function RemindersTab({ supabase, C }) {
           </div>
         </>
       )}
-      {s.menu.published && !s.menu.dinner && mine.length > 0 && !isOpen && <Box C={C} tone="warn">Better to wait for the dinner menu: messages will then name each customer's favourite dish.</Box>}
+      {s.menu.published && !s.menu.dinner && mine.length > 0 && !isOpen && <Box C={C} tone="warn">These messages use the menu published earlier today. If tonight's dinner is different, publish it first.</Box>}
 
       {cur ? (
         <div className="ht-card" style={{ padding: 16 }}>
           <div style={{ fontSize: 18, fontWeight: 800, color: C.ink }}>{cur.name || "(no name)"}</div>
           <div style={{ fontSize: 13, color: C.inkMid }}>{cur.tower || "Tower ?"} · {cur.days} days quiet{cur.orders ? ` · ${cur.orders} orders` : ""}</div>
-          {cur.dish && <div style={{ display: "inline-block", marginTop: 8, padding: "3px 10px", borderRadius: 8, background: C.saffronLight, color: "#7a3a08", fontSize: 12, fontWeight: 700 }}>{cur.basis === "confirmed" ? "Favourite" : "Orders often"}: {cur.dish} · on tonight's menu</div>}
+          {cur.dish && <div style={{ display: "inline-block", marginTop: 8, padding: "3px 10px", borderRadius: 8, background: C.saffronLight, color: "#7a3a08", fontSize: 12, fontWeight: 700 }}>{cur.basis === "confirmed" ? "Favourite" : "Orders often"}: {cur.dish} · on today's menu</div>}
           <div style={{ background: C.greenLight, borderRadius: 10, padding: 12, margin: "12px 0", fontSize: 14, color: C.ink, whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.5 }}>{cur.message}</div>
           {isOpen ? (
             <>
