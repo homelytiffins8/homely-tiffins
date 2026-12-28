@@ -161,7 +161,7 @@ export function RemindersTab({ supabase, C }) {
         </div>
       )}
       <div aria-live="polite" style={{ minHeight: 20, fontSize: 13, color: C.ink, margin: "10px 0" }}>{msg}</div>
-      {lastSent && !isOpen && <button className="ht-btn btn-ghost btn-sm" disabled={busy} onClick={() => act(lastSent, "undo", "Undone. They are back on the list.")}>↩ Undo: {lastSent.name || "last one"} was not sent</button>}
+      {lastSent && !isOpen && sent.some(x => x.id === lastSent.id) && <button className="ht-btn btn-ghost btn-sm" disabled={busy} onClick={() => act(lastSent, "undo", "Undone. They are back on the list.")}>↩ Undo: {lastSent.name || "last one"} was not sent</button>}
       {!cur && claude.length > 0 && s.menu.published && (
         <Box C={C}>Claude has {claude.length} {claude.length === 1 ? "name" : "names"} left for today. If the laptop is off, send them from here.
           <div style={{ marginTop: 8 }}><button className="ht-btn btn-secondary btn-sm" disabled={busy} onClick={takeAll}>Send them from this phone</button></div></Box>
