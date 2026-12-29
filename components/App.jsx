@@ -3755,6 +3755,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
   // "How did you hear about Homely?" sheet (first order only): "checking" | "open" | "closed".
   // The feedback poll waits until it is closed so the two never stack.
   const [acqState, setAcqState] = useState("closed");
+  // Order on which that question was shown: the poster below skips it, so an answer leads straight to the order status.
+  const [acqAskedOrderId, setAcqAskedOrderId] = useState(null);
   // Rate-delivery-time poster: holds the just-placed order id; opens after the pop-ups above are done.
   const [ratePosterOrderId, setRatePosterOrderId] = useState(null);
   // Same-day payment poster pop-up: once a day per device, on the home page, till PAY_POSTER_UNTIL.
@@ -4374,7 +4376,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
 
         {/* "How did you hear about Homely?" — the database only opens it after a customer's first successful order */}
         {!isRejected && (
-          <AcquisitionSourcePrompt key={live.id} supabase={supabase} C={C} orderId={live.id} onStateChange={setAcqState} />
+          <AcquisitionSourcePrompt key={live.id} supabase={supabase} C={C} orderId={live.id}
+            onStateChange={s => { setAcqState(s); if (s === "open") setAcqAskedOrderId(live.id); }} />
         )}
 
         {/* Feedback poll — appears once after placing an order, if live */}
@@ -4387,8 +4390,8 @@ function CustomerApp({ menu, planConfig, contactInfo, orders, ordersHistory = []
           />
         )}
 
-        {/* Rate-delivery-time poster — after every order, once the other pop-ups are closed. */}
-        {ratePosterOrderId === live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
+        {/* Rate-delivery-time poster — after every order, once the other pop-ups are closed. Not on the order that asked "how did you hear". */}
+        {ratePosterOrderId === live.id && acqAskedOrderId !== live.id && !isRejected && acqState === "closed" && prefPromptOrderId !== live.id && !(pollOrder && isPollLive(poll)) && (
           pricePosterOn()
             ? <PricePosterPopup onClose={() => setRatePosterOrderId(null)} />
             : <RatePosterPopup onClose={() => setRatePosterOrderId(null)} />
