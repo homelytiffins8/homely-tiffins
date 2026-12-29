@@ -6619,7 +6619,55 @@ function printKOT(order) {
   w.document.close();
 }
 
-function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, onMarkOldPaid }) {
+// ─────────────────────────────────────────────
+// 1ST ORDER — green card on the Orders tab
+// ─────────────────────────────────────────────
+// Returns the ids of dashboard orders that are the customer's first order ever
+// (by phone; rejected orders don't count). The check goes to the orders table,
+// not the ~100 days of history in memory, so an old customer coming back is
+// never shown as new. Until the server has answered, a card stays normal.
+function useFirstOrderIds(orders, now) {
+  const [past, setPast] = useState({}); // phone -> [{ id, t, status }]
+  const loading = useRef(false);
+  useEffect(() => {
+    if (loading.current) return;
+    const phones = [...new Set(orders.map(o => o.phone))].filter(p => p && !past[p]).slice(0, 100);
+    if (!phones.length) return;
+    loading.current = true;
+    (async () => {
+      try {
+        const { data, error } = await selectAllRows(() => supabase.from("orders")
+          .select("id, phone, status, created_at").in("phone", phones).order("id", { ascending: true }));
+        if (error) throw error;
+        const found = {};
+        phones.forEach(p => { found[p] = []; });
+        data.forEach(r => { if (found[r.phone]) found[r.phone].push({ id: r.id, t: new Date(r.created_at).getTime(), status: r.status }); });
+        loading.current = false;
+        setPast(prev => ({ ...prev, ...found }));
+      } catch (err) {
+        loading.current = false; // tried again on the next 30-second tick
+        console.error("[first order check] failed:", err);
+      }
+    })();
+  }, [orders, past, now]);
+
+  return useMemo(() => {
+    const live = new Map(orders.map(o => [o.id, o])); // fresher status than the check above
+    const byPhone = {};
+    orders.forEach(o => { (byPhone[o.phone] = byPhone[o.phone] || []).push({ id: o.id, t: new Date(o.createdAt).getTime(), status: o.status }); });
+    const ids = new Set();
+    Object.keys(byPhone).forEach(phone => {
+      if (!past[phone]) return;
+      const first = [...past[phone].filter(r => !live.has(r.id)), ...byPhone[phone]]
+        .filter(r => r.status !== "rejected")
+        .sort((a, b) => a.t - b.t)[0];
+      if (first && live.has(first.id)) ids.add(first.id);
+    });
+    return ids;
+  }, [orders, past]);
+}
+
+function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, onMarkOldPaid, isFirstOrder }) {
   const payFlag = payFlagFor(payFlags, order);
   const [showRejectModal, setShowRejectModal] = useState(false);
   const next = STATUS_FLOW[order.status];
@@ -6633,7 +6681,7 @@ function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, on
   // Urgent: order has been in Preparing too long → demand attention
   const isUrgent = order.status === "preparing" && elapsedMin > 20;
 
-  // Card highlight priority: URGENT (red) > has-note (blue) > default
+  // Card highlight priority: 1st order (green, red border if urgent) > URGENT (red) > has-note (blue) > default
   const cardBg = isUrgent
     ? "#FFEBEE"
     : (hasInstructions && isActive ? "#E3F2FD" : C.white);
@@ -6650,8 +6698,12 @@ function OrderCard({ order, onAdvance, onReject, onSetPayment, now, payFlags, on
       borderColor: cardBorder,
       background: cardBg,
       // Last payment pending (earlier online/cash order unpaid, ordered again): dark-red border + band
+      ...(isFirstOrder ? { border: `2.5px solid ${isUrgent ? "#EF5350" : "#1E8E3E"}`, background: "#C8EFD0", overflow: "hidden" } : null),
       ...(payFlag ? { border: `2.5px solid ${PAY_FLAG_RED}`, background: "#FBEDED", overflow: "hidden" } : null),
     }}>
+      {isFirstOrder && !payFlag && (
+        <div style={{ background: "#1E8E3E", color: "#fff", margin: "-18px -18px 14px", padding: "8px 18px", fontSize: 14, fontWeight: 800 }}>⭐ 1st order</div>
+      )}
       {payFlag && <PayPendingBand flag={payFlag} onMarkPaid={onMarkOldPaid} style={{ margin: "-18px -18px 14px" }} />}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 10 }}>
         <div>
@@ -6809,6 +6861,7 @@ function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment, payFla
     const id = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(id);
   }, []);
+  const firstOrderIds = useFirstOrderIds(todayOrders, now);
 
   const counts = {
     pending:    todayOrders.filter(o => o.status === "pending").length,
@@ -6896,7 +6949,7 @@ function OrderDashboard({ todayOrders, onAdvance, onReject, onSetPayment, payFla
               <p style={{ fontSize: 13 }}>No {selectedConfig.label.toLowerCase()} orders</p>
             </div>
           ) : (
-            filteredOrders.map(o => <OrderCard key={o.id} order={o} onAdvance={onAdvance} onReject={onReject} onSetPayment={onSetPayment} now={now} payFlags={payFlags} onMarkOldPaid={onMarkOldPaid} />)
+            filteredOrders.map(o => <OrderCard key={o.id} order={o} isFirstOrder={firstOrderIds.has(o.id)} onAdvance={onAdvance} onReject={onReject} onSetPayment={onSetPayment} now={now} payFlags={payFlags} onMarkOldPaid={onMarkOldPaid} />)
           )}
         </div>
       )}
